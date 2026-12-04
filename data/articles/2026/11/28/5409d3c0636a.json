@@ -1,0 +1,3128 @@
+{
+  "schemaVersion": 3,
+  "id": "5409d3c0636a",
+  "title": "Evaluating agents entirely on the Hub",
+  "summary": "来自原始信息源的最新动态，点击标题查看完整内容。",
+  "url": "https://huggingface.co/blog/agent-evals-on-the-hub",
+  "source": "Hugging Face",
+  "sourceDomain": "huggingface.co",
+  "publishedAt": "2026-11-28T00:00:00Z",
+  "category": "agent",
+  "tags": [
+    "Agent"
+  ],
+  "score": 66,
+  "signal": "normal",
+  "originalUrl": "https://huggingface.co/blog/agent-evals-on-the-hub",
+  "resolvedUrl": "https://huggingface.co/blog/agent-evals-on-the-hub",
+  "fetchedAt": "2026-12-04T08:02:20.524738Z",
+  "contentKind": "page",
+  "archiveVersion": 2,
+  "bodyFormatVersion": 3,
+  "body": "TDLR: Agents can now be evaluated on realistic, long-running benchmarks entirely on the Hugging Face Hub. We evaluated six open models, from Hy4 to Inkling-2-Mini, on Google's Physical-Engineering's Last Exam (PLE). All pieces, from sandboxing to traces, ran on HF's infrastructure. Code is here.\n\nAI benchmarks are no longer a prompt and an answer. Each task is a container holding a whole project, sometimes with several apps running inside it. A harness drives the model through tens or hundreds of tool calls, and grading may need a container of its own plus an LLM judge. Running all of this usually takes a workstation with Docker, a handful of API keys, and a laptop that has to stay awake for a day.\n\nThis post explains how we did it, what broke along the way, and how to read the numbers.\n\nPLE is one of the natively supported benchmarks on the Hub (learn more about this new feature here).\n\nIf you're designing an evaluation of your own (choosing the claim, checking the verifier, reporting uncertainty, deciding what to open), start with How to build and maintain an agentic evaluation. This post is the second half. It focuses on running a large, hard and private benchmark at scale on the Hub, with harnesses that weren't built for it.\n\n## In short\n\nEvery piece of the run lives on the Hub. The benchmark's tasks are a gated dataset, the models are served through Inference Providers, and the evaluation framework, Harbor, runs each task in an HF Jobs sandbox, which is serverless CPU and GPU compute. Each PLE task comes with a Docker image, and the complex ones are stored in the Hub's container registry. Each finished trial is pushed to a private dataset as a session trace. Once you've run the launch_job.sh script, you can close your laptop.\n\nWe evaluated all six models with Terminus-2, a minimal agent harness created the by Harbor authors. We also ran GLM-5.3-Flash and the two Inkling models with OpenAI's Codex, a more sophisticated harness. Connecting them to the Hub took three thin infrastructure adapters. These are explained in detail below.\n\nA full run costs between about $7 and $220. PLE has 29 tasks and the agent gets 3 attempts (trials) at each; for GLM-5.3-Flash that came to $47–60 per harness, almost all of it inference, and sandboxes add about two dollars. Bigger models and longer Codex sessions cost more, as the cost section shows.\n\nThe harness matters as much as the model. On the same tasks, with the same model and the same judge, GLM-5.3-Flash scores 0.273 with terminus-2 and 0.152 with Codex, while both Inkling models do better with Codex. The two harnesses don't run under the same conditions, though: terminus-2 has no image input and we capped it at 150 turns, while Codex sees images and has no turn cap. Across the six models, Hy4 scores highest, at 0.349 with terminus-2. The Harness Leaderboard compares more agent harnesses on the same benchmarks.\n\n## Why run evaluations on the Hub\n\nThree things are hard about agent evals, and the Hub already has an answer for each:\n\nProblem\n\nUsual setup\n\nOn the Hub\n\nWhere the task runs\n\nDocker on a workstation, or a sandbox vendor account\n\nHF Jobs sandboxes, sized per task, billed to your org\n\nWhere the model runs\n\nOne API key per provider\n\nInference Providers: access to a wide variety of models, billed to your org\n\nWhere the results go\n\nA local jobs/ folder\n\nA private dataset: one trace per trial, live, browsable\n\nThe fourth piece is the benchmark itself. PLE is published as Harbor task folders in a gated dataset. Its terms forbid redistributing the tasks, so everything that contains task content (agent traces, run archives, images) stays private in the evaluating org. That's the protected column of the release-strategy table in the evaluation guide: with a gated benchmark you can still open the method, the code and the scores, but the traces stay with the people who agreed to the terms.\n\n## The stack\n\nThe figure below summarizes the overall architecture:\n\nYou start a run like this (GitHub repository is here):\n\n```\nexport HF_BILL_TO=<your-org> TRACES_REPO=<your-org>/<private-dataset>\nAGENT=Codex TASKS=<task ids> N_ATTEMPTS=3 N_CONCURRENT=29 scripts/launch_job.sh\n```\n\nThe launcher sends the committed code to a CPU Job as an archive. Harbor runs there and creates one sandbox per trial: 29 tasks with 3 trials each, as the environment variables above say. While the run continues, a small watcher pushes each finished trial's trace and an updated per-task results file to a private dataset. Progress lines (TRIAL … reward=…, ALERT …) show up in the Job logs, so you can follow a run from your phone. HF_BILL_TO sets the Hugging Face org that pays, and AGENT picks the harness, Codex in the example above.\n\nA run that partly failed doesn't have to be repeated: a regrade job takes the run archive from the dataset and re-runs only the graders of the trials whose grading failed.\n\n## Adapter 1: Harbor environments on HF Jobs sandboxes\n\nHugging Face provides a Sandbox: an isolated environment in which agents can run. It's powered by Jobs and runs a small exec and file server, created in seconds from any public image. Harbor's built-in hf-sandbox environment runs on top of it, and it is what the evaluation guide uses. PLE asks for a bit more: network rules that change between phases (setup with network, an agent without it, a grader that may reach only its judge) and images built from multi-stage Dockerfiles. So we wrote a small environment for Harbor 0.20 on the same Sandbox API.\n\nEach task declares the CPUs and memory it needs, and the adapter picks the cheapest CPU flavor that covers them; most PLE tasks fit cpu-basic or cpu-upgrade. Single-stage Dockerfiles need no builder at all: the sandbox starts from the FROM image, and the adapter replays the Dockerfile inside it (RUN, ENV, WORKDIR, COPY, …). Anything that can't be replayed faithfully fails loudly rather than building something different.\n\nNetwork rules change per phase. After setup, every command runs under a Landlock ruleset that denies outbound TCP; it's inherited by every child process and can't be undone, even by root. Where a phase needs an allowlist, a small CONNECT proxy started before confinement forwards only to the allowed hosts, which is how PLE's judge-graded verifiers reach exactly one host. huggingface_hub 2.5.0 has since added network policies to sandboxes. They fit graders and agents that run from prebuilt images directly, but we kept Landlock for the multi-service world tasks.\n\nFinally, agents like Codex run as a single command that lasts for hours. Commands that may run longer than a few minutes are therefore started detached and polled with short requests.\n\n## Adapter 2: task images that a Space can't build\n\nTwelve PLE tasks are worlds: a 14-stage Dockerfile with FreeCAD, LibreOffice, MySQL, PostgreSQL, Redis, Nextcloud, OpenProject, Wiki.js, Collabora and a gateway in front of a dozen MCP servers, started by a health check. Up to 12 GB of RAM at runtime, ~8 GB of image.\n\nA Docker Space builder ran out of memory at OpenProject's asset precompile on every hardware tier. Instead, kaniko in a cpu-performance Job (32 vCPU / 256 GB) builds each image in 36–86 minutes and pushes it to a private repo in the Hub's container registry (cr.hf.co). We built all 12 images in parallel. They have to stay private, because they contain gated benchmark data.\n\nJobs pull public images, but a sandbox can't be given credentials for a private one. Kaniko's single-snapshot builds are the public base image plus a few build layers, so the image adapter starts the sandbox from the public base and streams the build layers into it, applying OCI whiteouts. It uses a short-lived, pull-only token for that one repository, and the HF token never enters the sandbox. The 7–8 GB of layers apply in 3–7 minutes.\n\nThe task's health check starts the apps. The apps, the agent and the grader's evidence-collection hook all share one Landlock domain that allows TCP only to the world's loopback ports (MCP gateway, MCP servers, web apps, databases), which we measured per image with a probe. Ports 80 and 443 are never allowed. In Docker terms, it's --network none plus loopback.\n\n## Adapter 3: models from inside the sandbox\n\nWe evaluate each model on 2 harnesses: Terminus-2 and Codex. Terminus-2 calls the model from the orchestrator and only sends keystrokes into the sandbox, so the sandbox never needs network. Codex, like most coding agents, runs inside the sandbox and calls the model API itself. That's how the PLE leaderboard runs it, so a leaderboard-style run needs a model path out of an otherwise sealed sandbox, without handing the agent a credential.\n\nThe model adapter is a ~350-line relay, using only the Python standard library, that starts on 127.0.0.1 before confinement.\n\nThe token stays out of the agent's reach. The relay reads it from a file that it then deletes, marks itself non-dumpable, and lives outside the agent's Landlock domain, so even root in the sandbox gets EACCES on its memory and environment. The agent gets a dummy key, and its only route out is the relay's port, which forwards only /v1/* to the router and pins the model id.\n\nLast, it adapts to what Codex expects. Codex groups MCP servers and its sub-agent tools into namespace tools, which the Chat Completions API doesn't have, so the relay flattens them and maps the calls back. We also register the relay as a custom provider, so Codex compacts long contexts locally instead of asking for server-side compaction, which only OpenAI offers.\n\nCodex itself (the leaderboard's version, 0.162.1) is installed while the sandbox still has network, before confinement, in a private Node.js so the world's own apps keep theirs.\n\n## Results on PLE\n\nBelow are the results of six open models, all served through Inference Providers. Claude Opus-5.5 was leveraged as a judge for rubric and checks-judge tasks, as in PLE's own setup (see the paper for details). Each score is a mean over the 29 dev tasks of each task's mean reward over 3 attempts.\n\nModel\n\nProvider\n\nHarness\n\nAll 29 tasks\n\n12 world tasks\n\n17 other tasks\n\nHy4\n\ndeepinfra\n\nterminus-2\n\n0.349\n\n0.360\n\n0.341\n\nInkling-2-Small\n\nprimeintellect\n\nCodex\n\n0.278\n\n0.291\n\n0.269\n\n—\n\n—\n\nterminus-2\n\n0.231\n\n0.292\n\n0.188\n\nGLM-5.3-Flash\n\nfireworks-ai\n\nterminus-2\n\n0.273\n\n0.333\n\n0.230\n\n—\n\n—\n\nCodex\n\n0.152\n\n0.214\n\n0.108\n\nGLM-5.3\n\ndeepinfra\n\nterminus-2\n\n0.266\n\n0.294\n\n0.245\n\nInkling-2-Mini\n\nprimeintellect\n\nCodex\n\n0.212\n\n0.294\n\n0.154\n\n—\n\n—\n\nterminus-2\n\n0.157\n\n0.285\n\n0.067\n\nHy4-flash\n\ndeepinfra\n\nterminus-2\n\n0.172\n\n0.234\n\n0.128\n\nterminus-2 ran with a 150-turn cap and without image input, so it can't look at the drawings and floor plans that some tasks depend on; Codex is version 0.162.1 with reasoning effort high and the 6-hour task limit. GLM-5.3-Flash ran on dataset revision e0c21fa, before the dataset was re-published; the other models ran on 9ca4de8. The two tasks that differ between the revisions scored 0 for every model and harness. The aggregate results of every run are public in OpenEvals/ple-harbor-results, and they're shown on the PLE leaderboard as community results from open pull requests on the model repos; the traces stay private because they contain task data.\n\nThe ranking depends on the harness. GLM-5.3-Flash does much better with terminus-2, while Inkling-2-Small and Inkling-2-Mini do better with Codex, so no single harness gives a fair comparison across models. For the Inkling models, almost all of the difference is on the 17 non-world tasks; on the world tasks, the two harnesses land within a hundredth of each other. Under terminus-2, the weaker models often hit the 150-turn cap without submitting anything (42 of 87 attempts for Inkling-2-Mini, against 10 for Hy4), which Codex, with no turn cap, avoids.\n\nThe chart below takes GLM-5.3-Flash task by task.\n\nFor GLM-5.3-Flash, with the same tasks and judge, terminus-2 beats Codex on 24 of 29 tasks; Codex wins 3, and 2 are tied at zero. The gap holds when the task set is resampled, and the PLE leaderboard shows the same effect across models: for some open models, the best and worst harness differ by a factor of four.\n\nUnder Codex, GLM-5.3-Flash keeps its sessions short. It works for a median of 4.4 minutes per task and then writes a completion summary, rather than running out of time. Under terminus-2, the median is about 15 minutes on the world tasks.\n\nThe worlds turned out to be not the hardest tasks. Both harnesses score higher on the world tasks than on the others, even though terminus-2 has no MCP client and reached the apps only with curl.\n\nVariance within a task is real. The three attempts at one task range from 0.14 to 0.61 in places, so single-attempt numbers on 29 tasks would be noisy, while the 3-attempt mean is stable to about ±0.015 for this setup.\n\nThese are community results, not official leaderboard submissions. The full list of caveats is in Limitations.\n\n## What it cost\n\nThe two GLM-5.3-Flash runs are the ones we costed in full. Everything below is billed to one org: Jobs and sandboxes by the minute, the model per token through Inference Providers, the judge per token on its own API. The table covers every trial that went into the two scores, including the ones that failed and were re-run; it leaves out development probes and smoke tests.\n\n—\n\nterminus-2 (29 tasks × 3)\n\nCodex (29 tasks × 3)\n\nModel: GLM-5.3-Flash via Inference Providers\n\n$43–52\n\n$41–43\n\nSandboxes: cpu-basic / cpu-upgrade\n\n$1.93 (76 sandbox-hours)\n\n$0.73 (31 sandbox-hours)\n\nJudge: Claude Opus 5.5 (estimated)\n\n≈ $6\n\n≈ $5\n\nTotal\n\n≈ $51–60\n\n≈ $47–49\n\nPer task (3 attempts)\n\n≈ $1.80–2.10\n\n≈ $1.60–1.70\n\nMedian agent time per attempt\n\n32 min\n\n4.6 min\n\nShared, one-time: building the 12 world images took 13 kaniko jobs, 11.7 hours on cpu-performance, for $22.21 (including one failed build). The orchestrator jobs ran on cpu-basic for 17 hours in total, for $0.17.\n\nInference is the most expensive part, but caching reduces the costs. Agents resend their whole context every turn: terminus-2 read 895M input tokens and Codex 1.23B, but 96% and 99% of them were cache hits. The ranges come from the router's own per-token prices, which varied between calls in our measurements ($0.15–0.225 per million uncached input tokens, about $0.03 cached, $0.50–0.75 output).\n\nSandboxes are almost free. CPU sandboxes cost $0.01–0.03 an hour, so even 29 trials in parallel, each with its own grader sandbox, add up to about two dollars. The judge cost is an estimate: the graders don't record token usage, so we estimated it from the size of what each rubric call reads, with Opus 5.5 at $4 / $20 per million tokens.\n\nOn wall-clock time, 29 tasks × 3 attempts with Codex, 29 at a time, took 98 minutes, and the 12 world tasks × 3 with terminus-2, 12 at a time, took about 2 hours. The 6-hour task limit was never close.\n\nFor scale, the PLE leaderboard lists about $14 per task for GLM 5.2 with Codex at list prices; GLM-5.3-Flash is a smaller, much cheaper model, and with this harness it also stops much earlier.\n\nFor the other runs, here is the model cost alone, from the token counts in the trajectories at the router's per-token prices. Sandboxes and the judge add a similar few dollars per run as for GLM-5.3-Flash.\n\nModel\n\nterminus-2\n\nCodex\n\nHy4\n\n$85\n\n—\n\nGLM-5.3\n\n$201\n\n—\n\nInkling-2-Small\n\n$41\n\n≈ $220\n\nInkling-2-Mini\n\n$18\n\n≈ $216\n\nHy4-flash\n\n$7\n\n—\n\nCodex costs much more per run than terminus-2 for the same model. It has no turn cap, keeps full tool outputs and images in its history, and makes many small calls that each resend the context, so the Inkling Codex runs read 6–11 billion input tokens, most of them cache hits. Provider prices matter too: GLM-5.3 cost more than Hy4 mainly because its provider charges about three times as much for cached input, and it also wrote about twice as many output tokens.\n\n## Limitations\n\nThese runs aren't official leaderboard submissions. terminus-2 isn't one of the leaderboard's harnesses, and it ran with a 150-turn cap. Codex ran with reasoning effort high, the highest the router accepts, rather than max, with web search disabled. It also ran through the relay's Responses-to-Chat translation, which doesn't send the model's reasoning back to it between turns. And Codex has no built-in settings for GLM-5.3-Flash, so it used fallback values, including a context window smaller than the model's, which makes it compact earlier.\n\nNetwork isolation is weaker for world tasks. Landlock filters by port, not by address, so a process in a world task could reach any internet host on one of the ~40 allowed app ports (never 80 or 443). UDP isn't blocked in any task.\n\nWorld tasks depend on private images. Their images live in a private repo in the Hub's container registry, and Jobs can't pull private images yet, so adapter 2 streams the build layers into each sandbox instead. Those images are also rebuilt on today's base: they're layered onto the current public python:3.13-slim-trixie, so if that tag moves, the base under the build layers changes.\n\nSome trials were re-run. Trials that failed because of our harness, not the agent, were re-run with the same attempt count: 7 in the terminus-2 runs (6 hit a port gap in two world images, 1 lost its terminal) and 10 in the Codex run (cut exec streams, remote compaction). We re-ran only the graders, not the agents, for the first terminus-2 run, after a working-directory bug in our backend, and for two Codex trials (a DNS failure and a timeout). One Codex trial that crashed but was still graded 0.0 was excluded in favour of its re-run. In the later runs, 5 Hy4-flash attempts and 1 GLM-5.3 attempt that lost their sandbox or hit a provider error were re-run the same way.\n\nThe models ran on different providers, chosen for price and tool-call support, and a provider's serving setup, such as quantization, can change a score. Codex runs also hit one limit of our setup: when the images in a Codex session's history passed the router's 30 MB per-request limit, the session ended early. That happened in 5 Inkling attempts, all on the floor-plan tasks, and they count as graded zeros.\n\nThree attempts per task is not many. Attempts at the same task vary a lot (0.14 to 0.61 in one case). The 29-task means are stable to about ±0.015 over attempts, but a different set of tasks could move them by ±0.08.\n\nFinally, terminus-2 has no image input and no MCP client. It scored near zero on the three floor-plan tasks, where it reads images pixel by pixel until it runs out of turns, and it used the world apps only through curl.\n\n## What broke, and what we changed\n\nIn case you're building something similar, here are some things you can leverage:\n\nSymptom\n\nCause\n\nFix\n\nSpace builds OOM-killed\n\nbuilder memory is fixed\n\nkaniko in a large CPU Job\n\npull access denied for a private image\n\nJobs take no registry credentials\n\napply build layers inside the sandbox\n\nkaniko fails on rm -rf /tmp/*\n\nit runs RUN steps in the Job's own filesystem\n\nskip the Job's mounted file in cleanups\n\nworld never becomes healthy\n\napps talk to each other on ports we hadn't allowed\n\nprobe each image's listening ports\n\n413 Payload Too Large\n\nResponses endpoint capped bodies at ~100 KB (now 32 MB)\n\nserve Responses over Chat Completions\n\nRemoteProtocolError after hours\n\none exec stream for a 2-hour command\n\ndetached commands, short polls\n\nCodex sees no MCP tools\n\nnamespace tool type dropped\n\nflatten and map back\n\n\"remote compaction v2\" errors\n\nCodex treats the relay as OpenAI\n\nregister it as a custom provider\n\nEach of these turned into a failed trial first. Because every trial's trace and the run archive land in the dataset as soon as they exist, a failure is an archive to read rather than a log that scrolled away, and a partial failure is a regrade rather than a re-run.\n\n## What's next\n\nWe plan to land all features into HF's infra, making the adapters unnecessary. This way, you'll be able to run everything with Harbor's built-in hf-sandbox environment.\n\nWe've already made the code base more general, so that it works with any Harbor benchmark. We've already ran evals for Long-Horizon-Terminal-Bench and Terminal-Bench v4.1, more on that soon.\n\nWe also plan to evaluate the harness adapters trained in Introducing harness adapters.\n\n## Openings: run your own benchmark this way\n\nNothing here is specific to PLE. Publish your tasks in Harbor format in a dataset, gated if the terms require it. Point the orchestrator at that dataset, with an org to bill and a private dataset for the traces. Build any images that can't be replayed with one kaniko Job per task. Then pick a harness and a model on Inference Providers, and read the traces in the dataset viewer while the run is still going.\n\nIf you evaluate a model or a harness this way, we'd love to hear what broke for you.\n\n## Acknowledgments and sources\n\nThanks to the authors of PLE for releasing a benchmark of real engineering work, with a public dev set, graders and a documented route for running it with Harbor, and to the Harbor maintainers for a task format and runtime that made an HF Jobs backend a matter of one environment class.\n\nBenchmark:\n\n- R. Han, Y. Zhuang, A. Ray, H. Yu, Z. CuiZhu, G. Lee, Y. Ming, B. Roy, V. Sakalkar, V. Tirumalashetty, B. Gokturk, T. Pfister, C.-Y. Lee. PLE: Physical-Engineering's Last Exam, 2026. arXiv:2610.30537\n\n- PLE dev set (29 tasks, gated): google/physical-engineerings-last-exam, pinned at commit e0c21fa\n\n- PLE dev leaderboard, used for the harness versions, reasoning settings and reference scores quoted here: ple-bench.com/leaderboard\n\nHarnesses and framework:\n\n- Harbor 0.20.0: task format, orchestrator and the terminus-2 agent\n\n- Codex 0.162.1, the version on the PLE leaderboard\n\nModels:\n\n- Evaluated, through Inference Providers: zai-org/GLM-5.3-Flash (fireworks-ai), zai-org/GLM-5.3, tencent/Hy4 and tencent/Hy4-flash (deepinfra), thinkingmachines/Inkling-2-Small and thinkingmachines/Inkling-2-Mini (primeintellect)\n\n- Judge: Claude Opus 5.5 (Anthropic), the judge PLE's rubric and checks-judge graders are calibrated with\n\nHugging Face infrastructure:\n\n- HF Jobs and the Sandbox API in huggingface_hub 2.4.0\n\n- Inference Providers\n\n- Session Trace format for the per-trial traces\n\n- The Hub's container registry (cr.hf.co) for the world-task images\n\n- huggingface_hub 2.5.0 sandbox network policies, (see adapter 1)\n\nOther tools:\n\n- kaniko for building images inside a Job\n\n- Landlock for network confinement without extra privileges\n\nRelated:\n\n- Introducing harness adapters, the companion post on training per-harness adapters\n\nAll scores in this post come from our own runs (private traces and run archives in the evaluating org) and are reproducible from them with the scoring script in the code release.",
+  "images": [
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-leaderboard-hub.webp",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-leaderboard-hub.webp",
+      "alt": "The leaderboard on the google/physical-engineerings-last-exam dataset page on the Hub, with tencent/Hy4 first at 34.9, followed by thinkingmachines/Inkling-2-Small, zai-org/GLM-5.3-Flash, zai-org/GLM-5.3 and other models.",
+      "id": "image_7690ef93b68ace3c"
+    },
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/hub-eval-stack-hf-light.png",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/hub-eval-stack-hf-light.png",
+      "alt": "The stack: a laptop launches a CPU Job running Harbor; it reads tasks from the gated dataset, calls Inference Providers (terminus-2), drives agent and grader sandboxes on HF Jobs, and pushes traces and results to a private dataset. World images come from the container registry; Codex reaches the model through a relay inside the agent sandbox; graders reach only the LLM judge.",
+      "id": "image_c1479a2a776ceabd"
+    },
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/hub-eval-stack-hf-dark.png",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/hub-eval-stack-hf-dark.png",
+      "alt": "The stack: a laptop launches a CPU Job running Harbor; it reads tasks from the gated dataset, calls Inference Providers (terminus-2), drives agent and grader sandboxes on HF Jobs, and pushes traces and results to a private dataset. World images come from the container registry; Codex reaches the model through a relay inside the agent sandbox; graders reach only the LLM judge.",
+      "id": "image_88ecd666cd3ca77e"
+    },
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-models-by-harness-hf-light.png",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-models-by-harness-hf-light.png",
+      "alt": "Mean reward of six open models on PLE with terminus-2 and Codex, overall and for the 12 world tasks and 17 other tasks. Hy4 scores 0.349 with terminus-2. Codex beats terminus-2 for Inkling-2-Small and Inkling-2-Mini, terminus-2 beats Codex for GLM-5.3-Flash.",
+      "id": "image_57b06cf87d9e862d"
+    },
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-models-by-harness-hf-dark.png",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-models-by-harness-hf-dark.png",
+      "alt": "Mean reward of six open models on PLE with terminus-2 and Codex, overall and for the 12 world tasks and 17 other tasks. Hy4 scores 0.349 with terminus-2. Codex beats terminus-2 for Inkling-2-Small and Inkling-2-Mini, terminus-2 beats Codex for GLM-5.3-Flash.",
+      "id": "image_e4deed86f04b5cdd"
+    },
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-per-task-by-harness-hf-light.png",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-per-task-by-harness-hf-light.png",
+      "alt": "Per-task reward of GLM-5.3-Flash on the 29 PLE dev tasks with terminus-2 and with Codex, mean of 3 attempts, in two panels: 12 world tasks and 17 other tasks. terminus-2 is higher on 24 tasks, Codex on 3, and 2 are tied at zero.",
+      "id": "image_b01576729d0ae7f8"
+    },
+    {
+      "src": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-per-task-by-harness-hf-dark.png",
+      "originalUrl": "https://huggingface.co/buckets/OpenEvals/hub-agent-evals-blog-figures/resolve/ple-per-task-by-harness-hf-dark.png",
+      "alt": "Per-task reward of GLM-5.3-Flash on the 29 PLE dev tasks with terminus-2 and with Codex, mean of 3 attempts, in two panels: 12 world tasks and 17 other tasks. terminus-2 is higher on 24 tasks, Codex on 3, and 2 are tied at zero.",
+      "id": "image_0315ddbb4f8b40a6"
+    }
+  ],
+  "videos": [],
+  "mediaFormatVersion": 2,
+  "hfContentVersion": 1,
+  "inlineContent": [
+    {
+      "id": "b0001",
+      "source": "TDLR: Agents can now be evaluated on realistic, long-running benchmarks entirely on the Hugging Face Hub. We evaluated six open models, from Hy4 to Inkling-2-Mini, on Google's Physical-Engineering's Last Exam (PLE). All pieces, from sandboxing to traces, ran on HF's infrastructure. Code is here.",
+      "spans": [
+        {
+          "start": 141,
+          "end": 144,
+          "kind": "a",
+          "href": "https://huggingface.co/tencent/Hy4"
+        },
+        {
+          "start": 148,
+          "end": 162,
+          "kind": "a",
+          "href": "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
+        },
+        {
+          "start": 176,
+          "end": 214,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets/google/physical-engineerings-last-exam"
+        },
+        {
+          "start": 291,
+          "end": 295,
+          "kind": "a",
+          "href": "https://github.com/NielsRogge/harbor-hf-jobs"
+        }
+      ]
+    },
+    {
+      "id": "b0002",
+      "source": "AI benchmarks are no longer a prompt and an answer. Each task is a container holding a whole project, sometimes with several apps running inside it. A harness drives the model through tens or hundreds of tool calls, and grading may need a container of its own plus an LLM judge. Running all of this usually takes a workstation with Docker, a handful of API keys, and a laptop that has to stay awake for a day.",
+      "spans": [
+        {
+          "start": 67,
+          "end": 76,
+          "kind": "a",
+          "href": "https://www.docker.com/resources/what-container/"
+        },
+        {
+          "start": 151,
+          "end": 158,
+          "kind": "a",
+          "href": "https://en.wikipedia.org/wiki/Agent_harness"
+        },
+        {
+          "start": 268,
+          "end": 277,
+          "kind": "a",
+          "href": "https://en.wikipedia.org/wiki/LLM-as-a-Judge"
+        }
+      ]
+    },
+    {
+      "id": "b0003",
+      "source": "This post explains how we did it, what broke along the way, and how to read the numbers.",
+      "spans": []
+    },
+    {
+      "id": "b0004",
+      "source": "PLE is one of the natively supported benchmarks on the Hub (learn more about this new feature here).",
+      "spans": [
+        {
+          "start": 37,
+          "end": 47,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets?benchmark=benchmark:official&sort=trending"
+        },
+        {
+          "start": 94,
+          "end": 98,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/eval-results"
+        }
+      ]
+    },
+    {
+      "id": "b0005",
+      "source": "If you're designing an evaluation of your own (choosing the claim, checking the verifier, reporting uncertainty, deciding what to open), start with How to build and maintain an agentic evaluation. This post is the second half. It focuses on running a large, hard and private benchmark at scale on the Hub, with harnesses that weren't built for it.",
+      "spans": [
+        {
+          "start": 148,
+          "end": 195,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/agentic-evals"
+        }
+      ]
+    },
+    {
+      "id": "b0006",
+      "source": "In short",
+      "spans": []
+    },
+    {
+      "id": "b0007",
+      "source": "Every piece of the run lives on the Hub. The benchmark's tasks are a gated dataset, the models are served through Inference Providers, and the evaluation framework, Harbor, runs each task in an HF Jobs sandbox, which is serverless CPU and GPU compute. Each PLE task comes with a Docker image, and the complex ones are stored in the Hub's container registry. Each finished trial is pushed to a private dataset as a session trace. Once you've run the launch_job.sh script, you can close your laptop.",
+      "spans": [
+        {
+          "start": 69,
+          "end": 82,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets/google/physical-engineerings-last-exam"
+        },
+        {
+          "start": 114,
+          "end": 133,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/inference-providers"
+        },
+        {
+          "start": 165,
+          "end": 171,
+          "kind": "a",
+          "href": "https://www.harborframework.com/"
+        },
+        {
+          "start": 194,
+          "end": 201,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/jobs-overview"
+        },
+        {
+          "start": 338,
+          "end": 356,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/en/container-images"
+        },
+        {
+          "start": 414,
+          "end": 427,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/en/session-traces-format"
+        },
+        {
+          "start": 449,
+          "end": 462,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0008",
+      "source": "We evaluated all six models with Terminus-2, a minimal agent harness created the by Harbor authors. We also ran GLM-5.3-Flash and the two Inkling models with OpenAI's Codex, a more sophisticated harness. Connecting them to the Hub took three thin infrastructure adapters. These are explained in detail below.",
+      "spans": [
+        {
+          "start": 33,
+          "end": 43,
+          "kind": "a",
+          "href": "https://github.com/harbor-framework/terminal-bench-1/tree/main/terminal_bench/agents/terminus_2"
+        },
+        {
+          "start": 167,
+          "end": 172,
+          "kind": "a",
+          "href": "https://github.com/openai/Codex"
+        }
+      ]
+    },
+    {
+      "id": "b0009",
+      "source": "A full run costs between about $7 and $220. PLE has 29 tasks and the agent gets 3 attempts (trials) at each; for GLM-5.3-Flash that came to $47–60 per harness, almost all of it inference, and sandboxes add about two dollars. Bigger models and longer Codex sessions cost more, as the cost section shows.",
+      "spans": [
+        {
+          "start": 283,
+          "end": 295,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/agent-evals-on-the-hub#what-it-cost"
+        }
+      ]
+    },
+    {
+      "id": "b0010",
+      "source": "The harness matters as much as the model. On the same tasks, with the same model and the same judge, GLM-5.3-Flash scores 0.273 with terminus-2 and 0.152 with Codex, while both Inkling models do better with Codex. The two harnesses don't run under the same conditions, though: terminus-2 has no image input and we capped it at 150 turns, while Codex sees images and has no turn cap. Across the six models, Hy4 scores highest, at 0.349 with terminus-2. The Harness Leaderboard compares more agent harnesses on the same benchmarks.",
+      "spans": [
+        {
+          "start": 456,
+          "end": 475,
+          "kind": "a",
+          "href": "https://huggingface.co/spaces/joelniklaus/harness-leaderboard"
+        }
+      ]
+    },
+    {
+      "id": "b0011",
+      "source": "Why run evaluations on the Hub",
+      "spans": []
+    },
+    {
+      "id": "b0012",
+      "source": "Three things are hard about agent evals, and the Hub already has an answer for each:",
+      "spans": []
+    },
+    {
+      "id": "b0013",
+      "source": "Problem",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0014",
+      "source": "Usual setup",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0015",
+      "source": "On the Hub",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0016",
+      "source": "Where the task runs",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0017",
+      "source": "Docker on a workstation, or a sandbox vendor account",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0018",
+      "source": "HF Jobs sandboxes, sized per task, billed to your org",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0019",
+      "source": "Where the model runs",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0020",
+      "source": "One API key per provider",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0021",
+      "source": "Inference Providers: access to a wide variety of models, billed to your org",
+      "spans": [
+        {
+          "start": 57,
+          "end": 75,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/inference-providers/main/en/pricing#billing-for-team-and-enterprise-organizations"
+        }
+      ],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0022",
+      "source": "Where the results go",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0023",
+      "source": "A local jobs/ folder",
+      "spans": [
+        {
+          "start": 8,
+          "end": 13,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0024",
+      "source": "A private dataset: one trace per trial, live, browsable",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0025",
+      "source": "The fourth piece is the benchmark itself. PLE is published as Harbor task folders in a gated dataset. Its terms forbid redistributing the tasks, so everything that contains task content (agent traces, run archives, images) stays private in the evaluating org. That's the protected column of the release-strategy table in the evaluation guide: with a gated benchmark you can still open the method, the code and the scores, but the traces stay with the people who agreed to the terms.",
+      "spans": [
+        {
+          "start": 321,
+          "end": 341,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/agentic-evals"
+        }
+      ]
+    },
+    {
+      "id": "b0026",
+      "source": "The stack",
+      "spans": []
+    },
+    {
+      "id": "b0027",
+      "source": "The figure below summarizes the overall architecture:",
+      "spans": []
+    },
+    {
+      "id": "b0028",
+      "source": "You start a run like this (GitHub repository is here):",
+      "spans": [
+        {
+          "start": 48,
+          "end": 52,
+          "kind": "a",
+          "href": "https://github.com/NielsRogge/harbor-hf-jobs"
+        }
+      ]
+    },
+    {
+      "id": "b0029",
+      "source": "The launcher sends the committed code to a CPU Job as an archive. Harbor runs there and creates one sandbox per trial: 29 tasks with 3 trials each, as the environment variables above say. While the run continues, a small watcher pushes each finished trial's trace and an updated per-task results file to a private dataset. Progress lines (TRIAL … reward=…, ALERT …) show up in the Job logs, so you can follow a run from your phone. HF_BILL_TO sets the Hugging Face org that pays, and AGENT picks the harness, Codex in the example above.",
+      "spans": [
+        {
+          "start": 258,
+          "end": 263,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/en/agent-traces"
+        },
+        {
+          "start": 339,
+          "end": 355,
+          "kind": "code"
+        },
+        {
+          "start": 357,
+          "end": 364,
+          "kind": "code"
+        },
+        {
+          "start": 432,
+          "end": 442,
+          "kind": "code"
+        },
+        {
+          "start": 484,
+          "end": 489,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0030",
+      "source": "A run that partly failed doesn't have to be repeated: a regrade job takes the run archive from the dataset and re-runs only the graders of the trials whose grading failed.",
+      "spans": []
+    },
+    {
+      "id": "b0031",
+      "source": "Adapter 1: Harbor environments on HF Jobs sandboxes",
+      "spans": []
+    },
+    {
+      "id": "b0032",
+      "source": "Hugging Face provides a Sandbox: an isolated environment in which agents can run. It's powered by Jobs and runs a small exec and file server, created in seconds from any public image. Harbor's built-in hf-sandbox environment runs on top of it, and it is what the evaluation guide uses. PLE asks for a bit more: network rules that change between phases (setup with network, an agent without it, a grader that may reach only its judge) and images built from multi-stage Dockerfiles. So we wrote a small environment for Harbor 0.20 on the same Sandbox API.",
+      "spans": [
+        {
+          "start": 24,
+          "end": 31,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/huggingface_hub/en/guides/sandbox"
+        },
+        {
+          "start": 98,
+          "end": 102,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/jobs-overview"
+        },
+        {
+          "start": 120,
+          "end": 124,
+          "kind": "a",
+          "href": "https://en.wikipedia.org/wiki/Exec_(system_call)"
+        },
+        {
+          "start": 202,
+          "end": 212,
+          "kind": "code"
+        },
+        {
+          "start": 259,
+          "end": 279,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/agentic-evals"
+        },
+        {
+          "start": 541,
+          "end": 548,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0033",
+      "source": "Each task declares the CPUs and memory it needs, and the adapter picks the cheapest CPU flavor that covers them; most PLE tasks fit cpu-basic or cpu-upgrade. Single-stage Dockerfiles need no builder at all: the sandbox starts from the FROM image, and the adapter replays the Dockerfile inside it (RUN, ENV, WORKDIR, COPY, …). Anything that can't be replayed faithfully fails loudly rather than building something different.",
+      "spans": [
+        {
+          "start": 132,
+          "end": 141,
+          "kind": "code"
+        },
+        {
+          "start": 145,
+          "end": 156,
+          "kind": "code"
+        },
+        {
+          "start": 235,
+          "end": 239,
+          "kind": "code"
+        },
+        {
+          "start": 297,
+          "end": 300,
+          "kind": "code"
+        },
+        {
+          "start": 302,
+          "end": 305,
+          "kind": "code"
+        },
+        {
+          "start": 307,
+          "end": 314,
+          "kind": "code"
+        },
+        {
+          "start": 316,
+          "end": 320,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0034",
+      "source": "Network rules change per phase. After setup, every command runs under a Landlock ruleset that denies outbound TCP; it's inherited by every child process and can't be undone, even by root. Where a phase needs an allowlist, a small CONNECT proxy started before confinement forwards only to the allowed hosts, which is how PLE's judge-graded verifiers reach exactly one host. huggingface_hub 2.5.0 has since added network policies to sandboxes. They fit graders and agents that run from prebuilt images directly, but we kept Landlock for the multi-service world tasks.",
+      "spans": [
+        {
+          "start": 72,
+          "end": 80,
+          "kind": "a",
+          "href": "https://docs.kernel.org/userspace-api/landlock.html"
+        },
+        {
+          "start": 373,
+          "end": 388,
+          "kind": "code"
+        },
+        {
+          "start": 389,
+          "end": 394,
+          "kind": "a",
+          "href": "https://github.com/huggingface/huggingface_hub/releases/tag/v2.5.0"
+        }
+      ]
+    },
+    {
+      "id": "b0035",
+      "source": "Finally, agents like Codex run as a single command that lasts for hours. Commands that may run longer than a few minutes are therefore started detached and polled with short requests.",
+      "spans": []
+    },
+    {
+      "id": "b0036",
+      "source": "Adapter 2: task images that a Space can't build",
+      "spans": []
+    },
+    {
+      "id": "b0037",
+      "source": "Twelve PLE tasks are worlds: a 14-stage Dockerfile with FreeCAD, LibreOffice, MySQL, PostgreSQL, Redis, Nextcloud, OpenProject, Wiki.js, Collabora and a gateway in front of a dozen MCP servers, started by a health check. Up to 12 GB of RAM at runtime, ~8 GB of image.",
+      "spans": [
+        {
+          "start": 21,
+          "end": 27,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0038",
+      "source": "A Docker Space builder ran out of memory at OpenProject's asset precompile on every hardware tier. Instead, kaniko in a cpu-performance Job (32 vCPU / 256 GB) builds each image in 36–86 minutes and pushes it to a private repo in the Hub's container registry (cr.hf.co). We built all 12 images in parallel. They have to stay private, because they contain gated benchmark data.",
+      "spans": [
+        {
+          "start": 108,
+          "end": 114,
+          "kind": "a",
+          "href": "https://github.com/GoogleContainerTools/kaniko"
+        },
+        {
+          "start": 120,
+          "end": 135,
+          "kind": "code"
+        },
+        {
+          "start": 259,
+          "end": 267,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0039",
+      "source": "Jobs pull public images, but a sandbox can't be given credentials for a private one. Kaniko's single-snapshot builds are the public base image plus a few build layers, so the image adapter starts the sandbox from the public base and streams the build layers into it, applying OCI whiteouts. It uses a short-lived, pull-only token for that one repository, and the HF token never enters the sandbox. The 7–8 GB of layers apply in 3–7 minutes.",
+      "spans": []
+    },
+    {
+      "id": "b0040",
+      "source": "The task's health check starts the apps. The apps, the agent and the grader's evidence-collection hook all share one Landlock domain that allows TCP only to the world's loopback ports (MCP gateway, MCP servers, web apps, databases), which we measured per image with a probe. Ports 80 and 443 are never allowed. In Docker terms, it's --network none plus loopback.",
+      "spans": [
+        {
+          "start": 333,
+          "end": 347,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0041",
+      "source": "Adapter 3: models from inside the sandbox",
+      "spans": []
+    },
+    {
+      "id": "b0042",
+      "source": "We evaluate each model on 2 harnesses: Terminus-2 and Codex. Terminus-2 calls the model from the orchestrator and only sends keystrokes into the sandbox, so the sandbox never needs network. Codex, like most coding agents, runs inside the sandbox and calls the model API itself. That's how the PLE leaderboard runs it, so a leaderboard-style run needs a model path out of an otherwise sealed sandbox, without handing the agent a credential.",
+      "spans": [
+        {
+          "start": 227,
+          "end": 233,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0043",
+      "source": "The model adapter is a ~350-line relay, using only the Python standard library, that starts on 127.0.0.1 before confinement.",
+      "spans": [
+        {
+          "start": 95,
+          "end": 104,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0044",
+      "source": "The token stays out of the agent's reach. The relay reads it from a file that it then deletes, marks itself non-dumpable, and lives outside the agent's Landlock domain, so even root in the sandbox gets EACCES on its memory and environment. The agent gets a dummy key, and its only route out is the relay's port, which forwards only /v1/* to the router and pins the model id.",
+      "spans": [
+        {
+          "start": 202,
+          "end": 208,
+          "kind": "code"
+        },
+        {
+          "start": 332,
+          "end": 337,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0045",
+      "source": "Last, it adapts to what Codex expects. Codex groups MCP servers and its sub-agent tools into namespace tools, which the Chat Completions API doesn't have, so the relay flattens them and maps the calls back. We also register the relay as a custom provider, so Codex compacts long contexts locally instead of asking for server-side compaction, which only OpenAI offers.",
+      "spans": [
+        {
+          "start": 93,
+          "end": 102,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0046",
+      "source": "Codex itself (the leaderboard's version, 0.162.1) is installed while the sandbox still has network, before confinement, in a private Node.js so the world's own apps keep theirs.",
+      "spans": []
+    },
+    {
+      "id": "b0047",
+      "source": "Results on PLE",
+      "spans": []
+    },
+    {
+      "id": "b0048",
+      "source": "Below are the results of six open models, all served through Inference Providers. Claude Opus-5.5 was leveraged as a judge for rubric and checks-judge tasks, as in PLE's own setup (see the paper for details). Each score is a mean over the 29 dev tasks of each task's mean reward over 3 attempts.",
+      "spans": [
+        {
+          "start": 189,
+          "end": 194,
+          "kind": "a",
+          "href": "https://huggingface.co/papers/2610.30537"
+        }
+      ]
+    },
+    {
+      "id": "b0049",
+      "source": "Model",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0050",
+      "source": "Provider",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0051",
+      "source": "Harness",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0052",
+      "source": "All 29 tasks",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 3,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0053",
+      "source": "12 world tasks",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 4,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0054",
+      "source": "17 other tasks",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 5,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0055",
+      "source": "Hy4",
+      "spans": [
+        {
+          "start": 0,
+          "end": 3,
+          "kind": "a",
+          "href": "https://huggingface.co/tencent/Hy4"
+        }
+      ],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0056",
+      "source": "deepinfra",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0057",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0058",
+      "source": "0.349",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0059",
+      "source": "0.360",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0060",
+      "source": "0.341",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0061",
+      "source": "Inkling-2-Small",
+      "spans": [
+        {
+          "start": 0,
+          "end": 15,
+          "kind": "a",
+          "href": "https://huggingface.co/thinkingmachines/Inkling-2-Small"
+        }
+      ],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0062",
+      "source": "primeintellect",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0063",
+      "source": "Codex",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0064",
+      "source": "0.278",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0065",
+      "source": "0.291",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0066",
+      "source": "0.269",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0067",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0068",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0069",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0070",
+      "source": "0.231",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0071",
+      "source": "0.292",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0072",
+      "source": "0.188",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0073",
+      "source": "GLM-5.3-Flash",
+      "spans": [
+        {
+          "start": 0,
+          "end": 13,
+          "kind": "a",
+          "href": "https://huggingface.co/zai-org/GLM-5.3-Flash"
+        }
+      ],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0074",
+      "source": "fireworks-ai",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0075",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0076",
+      "source": "0.273",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0077",
+      "source": "0.333",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0078",
+      "source": "0.230",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0079",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0080",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0081",
+      "source": "Codex",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0082",
+      "source": "0.152",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0083",
+      "source": "0.214",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0084",
+      "source": "0.108",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0085",
+      "source": "GLM-5.3",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "a",
+          "href": "https://huggingface.co/zai-org/GLM-5.3"
+        }
+      ],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0086",
+      "source": "deepinfra",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0087",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0088",
+      "source": "0.266",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0089",
+      "source": "0.294",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0090",
+      "source": "0.245",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0091",
+      "source": "Inkling-2-Mini",
+      "spans": [
+        {
+          "start": 0,
+          "end": 14,
+          "kind": "a",
+          "href": "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
+        }
+      ],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0092",
+      "source": "primeintellect",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0093",
+      "source": "Codex",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0094",
+      "source": "0.212",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0095",
+      "source": "0.294",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0096",
+      "source": "0.154",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0097",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0098",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0099",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0100",
+      "source": "0.157",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0101",
+      "source": "0.285",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0102",
+      "source": "0.067",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0103",
+      "source": "Hy4-flash",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "a",
+          "href": "https://huggingface.co/tencent/Hy4-flash"
+        }
+      ],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0104",
+      "source": "deepinfra",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0105",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0106",
+      "source": "0.172",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0107",
+      "source": "0.234",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0108",
+      "source": "0.128",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0109",
+      "source": "terminus-2 ran with a 150-turn cap and without image input, so it can't look at the drawings and floor plans that some tasks depend on; Codex is version 0.162.1 with reasoning effort high and the 6-hour task limit. GLM-5.3-Flash ran on dataset revision e0c21fa, before the dataset was re-published; the other models ran on 9ca4de8. The two tasks that differ between the revisions scored 0 for every model and harness. The aggregate results of every run are public in OpenEvals/ple-harbor-results, and they're shown on the PLE leaderboard as community results from open pull requests on the model repos; the traces stay private because they contain task data.",
+      "spans": [
+        {
+          "start": 183,
+          "end": 187,
+          "kind": "code"
+        },
+        {
+          "start": 253,
+          "end": 260,
+          "kind": "code"
+        },
+        {
+          "start": 323,
+          "end": 330,
+          "kind": "code"
+        },
+        {
+          "start": 467,
+          "end": 495,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets/OpenEvals/ple-harbor-results"
+        }
+      ]
+    },
+    {
+      "id": "b0110",
+      "source": "The ranking depends on the harness. GLM-5.3-Flash does much better with terminus-2, while Inkling-2-Small and Inkling-2-Mini do better with Codex, so no single harness gives a fair comparison across models. For the Inkling models, almost all of the difference is on the 17 non-world tasks; on the world tasks, the two harnesses land within a hundredth of each other. Under terminus-2, the weaker models often hit the 150-turn cap without submitting anything (42 of 87 attempts for Inkling-2-Mini, against 10 for Hy4), which Codex, with no turn cap, avoids.",
+      "spans": []
+    },
+    {
+      "id": "b0111",
+      "source": "The chart below takes GLM-5.3-Flash task by task.",
+      "spans": []
+    },
+    {
+      "id": "b0112",
+      "source": "For GLM-5.3-Flash, with the same tasks and judge, terminus-2 beats Codex on 24 of 29 tasks; Codex wins 3, and 2 are tied at zero. The gap holds when the task set is resampled, and the PLE leaderboard shows the same effect across models: for some open models, the best and worst harness differ by a factor of four.",
+      "spans": []
+    },
+    {
+      "id": "b0113",
+      "source": "Under Codex, GLM-5.3-Flash keeps its sessions short. It works for a median of 4.4 minutes per task and then writes a completion summary, rather than running out of time. Under terminus-2, the median is about 15 minutes on the world tasks.",
+      "spans": []
+    },
+    {
+      "id": "b0114",
+      "source": "The worlds turned out to be not the hardest tasks. Both harnesses score higher on the world tasks than on the others, even though terminus-2 has no MCP client and reached the apps only with curl.",
+      "spans": [
+        {
+          "start": 190,
+          "end": 194,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0115",
+      "source": "Variance within a task is real. The three attempts at one task range from 0.14 to 0.61 in places, so single-attempt numbers on 29 tasks would be noisy, while the 3-attempt mean is stable to about ±0.015 for this setup.",
+      "spans": []
+    },
+    {
+      "id": "b0116",
+      "source": "These are community results, not official leaderboard submissions. The full list of caveats is in Limitations.",
+      "spans": [
+        {
+          "start": 98,
+          "end": 109,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/agent-evals-on-the-hub#limitations"
+        }
+      ]
+    },
+    {
+      "id": "b0117",
+      "source": "What it cost",
+      "spans": []
+    },
+    {
+      "id": "b0118",
+      "source": "The two GLM-5.3-Flash runs are the ones we costed in full. Everything below is billed to one org: Jobs and sandboxes by the minute, the model per token through Inference Providers, the judge per token on its own API. The table covers every trial that went into the two scores, including the ones that failed and were re-run; it leaves out development probes and smoke tests.",
+      "spans": []
+    },
+    {
+      "id": "b0119",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0120",
+      "source": "terminus-2 (29 tasks × 3)",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0121",
+      "source": "Codex (29 tasks × 3)",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0122",
+      "source": "Model: GLM-5.3-Flash via Inference Providers",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0123",
+      "source": "$43–52",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0124",
+      "source": "$41–43",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0125",
+      "source": "Sandboxes: cpu-basic / cpu-upgrade",
+      "spans": [
+        {
+          "start": 11,
+          "end": 20,
+          "kind": "code"
+        },
+        {
+          "start": 23,
+          "end": 34,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0126",
+      "source": "$1.93 (76 sandbox-hours)",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0127",
+      "source": "$0.73 (31 sandbox-hours)",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0128",
+      "source": "Judge: Claude Opus 5.5 (estimated)",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0129",
+      "source": "≈ $6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0130",
+      "source": "≈ $5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0131",
+      "source": "Total",
+      "spans": [
+        {
+          "start": 0,
+          "end": 5,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0132",
+      "source": "≈ $51–60",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0133",
+      "source": "≈ $47–49",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0134",
+      "source": "Per task (3 attempts)",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0135",
+      "source": "≈ $1.80–2.10",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0136",
+      "source": "≈ $1.60–1.70",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0137",
+      "source": "Median agent time per attempt",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0138",
+      "source": "32 min",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0139",
+      "source": "4.6 min",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0140",
+      "source": "Shared, one-time: building the 12 world images took 13 kaniko jobs, 11.7 hours on cpu-performance, for $22.21 (including one failed build). The orchestrator jobs ran on cpu-basic for 17 hours in total, for $0.17.",
+      "spans": [
+        {
+          "start": 82,
+          "end": 97,
+          "kind": "code"
+        },
+        {
+          "start": 169,
+          "end": 178,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0141",
+      "source": "Inference is the most expensive part, but caching reduces the costs. Agents resend their whole context every turn: terminus-2 read 895M input tokens and Codex 1.23B, but 96% and 99% of them were cache hits. The ranges come from the router's own per-token prices, which varied between calls in our measurements ($0.15–0.225 per million uncached input tokens, about $0.03 cached, $0.50–0.75 output).",
+      "spans": [
+        {
+          "start": 42,
+          "end": 49,
+          "kind": "a",
+          "href": "https://www.ibm.com/think/topics/prompt-caching"
+        }
+      ]
+    },
+    {
+      "id": "b0142",
+      "source": "Sandboxes are almost free. CPU sandboxes cost $0.01–0.03 an hour, so even 29 trials in parallel, each with its own grader sandbox, add up to about two dollars. The judge cost is an estimate: the graders don't record token usage, so we estimated it from the size of what each rubric call reads, with Opus 5.5 at $4 / $20 per million tokens.",
+      "spans": []
+    },
+    {
+      "id": "b0143",
+      "source": "On wall-clock time, 29 tasks × 3 attempts with Codex, 29 at a time, took 98 minutes, and the 12 world tasks × 3 with terminus-2, 12 at a time, took about 2 hours. The 6-hour task limit was never close.",
+      "spans": []
+    },
+    {
+      "id": "b0144",
+      "source": "For scale, the PLE leaderboard lists about $14 per task for GLM 5.2 with Codex at list prices; GLM-5.3-Flash is a smaller, much cheaper model, and with this harness it also stops much earlier.",
+      "spans": []
+    },
+    {
+      "id": "b0145",
+      "source": "For the other runs, here is the model cost alone, from the token counts in the trajectories at the router's per-token prices. Sandboxes and the judge add a similar few dollars per run as for GLM-5.3-Flash.",
+      "spans": []
+    },
+    {
+      "id": "b0146",
+      "source": "Model",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0147",
+      "source": "terminus-2",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0148",
+      "source": "Codex",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0149",
+      "source": "Hy4",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0150",
+      "source": "$85",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0151",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0152",
+      "source": "GLM-5.3",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0153",
+      "source": "$201",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0154",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0155",
+      "source": "Inkling-2-Small",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0156",
+      "source": "$41",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0157",
+      "source": "≈ $220",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0158",
+      "source": "Inkling-2-Mini",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0159",
+      "source": "$18",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0160",
+      "source": "≈ $216",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0161",
+      "source": "Hy4-flash",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0162",
+      "source": "$7",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0163",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0164",
+      "source": "Codex costs much more per run than terminus-2 for the same model. It has no turn cap, keeps full tool outputs and images in its history, and makes many small calls that each resend the context, so the Inkling Codex runs read 6–11 billion input tokens, most of them cache hits. Provider prices matter too: GLM-5.3 cost more than Hy4 mainly because its provider charges about three times as much for cached input, and it also wrote about twice as many output tokens.",
+      "spans": []
+    },
+    {
+      "id": "b0165",
+      "source": "Limitations",
+      "spans": []
+    },
+    {
+      "id": "b0166",
+      "source": "These runs aren't official leaderboard submissions. terminus-2 isn't one of the leaderboard's harnesses, and it ran with a 150-turn cap. Codex ran with reasoning effort high, the highest the router accepts, rather than max, with web search disabled. It also ran through the relay's Responses-to-Chat translation, which doesn't send the model's reasoning back to it between turns. And Codex has no built-in settings for GLM-5.3-Flash, so it used fallback values, including a context window smaller than the model's, which makes it compact earlier.",
+      "spans": [
+        {
+          "start": 169,
+          "end": 173,
+          "kind": "code"
+        },
+        {
+          "start": 219,
+          "end": 222,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0167",
+      "source": "Network isolation is weaker for world tasks. Landlock filters by port, not by address, so a process in a world task could reach any internet host on one of the ~40 allowed app ports (never 80 or 443). UDP isn't blocked in any task.",
+      "spans": []
+    },
+    {
+      "id": "b0168",
+      "source": "World tasks depend on private images. Their images live in a private repo in the Hub's container registry, and Jobs can't pull private images yet, so adapter 2 streams the build layers into each sandbox instead. Those images are also rebuilt on today's base: they're layered onto the current public python:3.13-slim-trixie, so if that tag moves, the base under the build layers changes.",
+      "spans": [
+        {
+          "start": 299,
+          "end": 322,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0169",
+      "source": "Some trials were re-run. Trials that failed because of our harness, not the agent, were re-run with the same attempt count: 7 in the terminus-2 runs (6 hit a port gap in two world images, 1 lost its terminal) and 10 in the Codex run (cut exec streams, remote compaction). We re-ran only the graders, not the agents, for the first terminus-2 run, after a working-directory bug in our backend, and for two Codex trials (a DNS failure and a timeout). One Codex trial that crashed but was still graded 0.0 was excluded in favour of its re-run. In the later runs, 5 Hy4-flash attempts and 1 GLM-5.3 attempt that lost their sandbox or hit a provider error were re-run the same way.",
+      "spans": []
+    },
+    {
+      "id": "b0170",
+      "source": "The models ran on different providers, chosen for price and tool-call support, and a provider's serving setup, such as quantization, can change a score. Codex runs also hit one limit of our setup: when the images in a Codex session's history passed the router's 30 MB per-request limit, the session ended early. That happened in 5 Inkling attempts, all on the floor-plan tasks, and they count as graded zeros.",
+      "spans": []
+    },
+    {
+      "id": "b0171",
+      "source": "Three attempts per task is not many. Attempts at the same task vary a lot (0.14 to 0.61 in one case). The 29-task means are stable to about ±0.015 over attempts, but a different set of tasks could move them by ±0.08.",
+      "spans": []
+    },
+    {
+      "id": "b0172",
+      "source": "Finally, terminus-2 has no image input and no MCP client. It scored near zero on the three floor-plan tasks, where it reads images pixel by pixel until it runs out of turns, and it used the world apps only through curl.",
+      "spans": [
+        {
+          "start": 214,
+          "end": 218,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0173",
+      "source": "What broke, and what we changed",
+      "spans": []
+    },
+    {
+      "id": "b0174",
+      "source": "In case you're building something similar, here are some things you can leverage:",
+      "spans": []
+    },
+    {
+      "id": "b0175",
+      "source": "Symptom",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0176",
+      "source": "Cause",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0177",
+      "source": "Fix",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0178",
+      "source": "Space builds OOM-killed",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0179",
+      "source": "builder memory is fixed",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0180",
+      "source": "kaniko in a large CPU Job",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0181",
+      "source": "pull access denied for a private image",
+      "spans": [
+        {
+          "start": 0,
+          "end": 18,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t5",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0182",
+      "source": "Jobs take no registry credentials",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0183",
+      "source": "apply build layers inside the sandbox",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0184",
+      "source": "kaniko fails on rm -rf /tmp/*",
+      "spans": [
+        {
+          "start": 16,
+          "end": 29,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t5",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0185",
+      "source": "it runs RUN steps in the Job's own filesystem",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0186",
+      "source": "skip the Job's mounted file in cleanups",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0187",
+      "source": "world never becomes healthy",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0188",
+      "source": "apps talk to each other on ports we hadn't allowed",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0189",
+      "source": "probe each image's listening ports",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0190",
+      "source": "413 Payload Too Large",
+      "spans": [
+        {
+          "start": 0,
+          "end": 21,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t5",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0191",
+      "source": "Responses endpoint capped bodies at ~100 KB (now 32 MB)",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0192",
+      "source": "serve Responses over Chat Completions",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0193",
+      "source": "RemoteProtocolError after hours",
+      "spans": [
+        {
+          "start": 0,
+          "end": 19,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t5",
+        "row": 6,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0194",
+      "source": "one exec stream for a 2-hour command",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 6,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0195",
+      "source": "detached commands, short polls",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 6,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0196",
+      "source": "Codex sees no MCP tools",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 7,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0197",
+      "source": "namespace tool type dropped",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "code"
+        }
+      ],
+      "table": {
+        "id": "t5",
+        "row": 7,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0198",
+      "source": "flatten and map back",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 7,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0199",
+      "source": "\"remote compaction v2\" errors",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 8,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0200",
+      "source": "Codex treats the relay as OpenAI",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 8,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0201",
+      "source": "register it as a custom provider",
+      "spans": [],
+      "table": {
+        "id": "t5",
+        "row": 8,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0202",
+      "source": "Each of these turned into a failed trial first. Because every trial's trace and the run archive land in the dataset as soon as they exist, a failure is an archive to read rather than a log that scrolled away, and a partial failure is a regrade rather than a re-run.",
+      "spans": []
+    },
+    {
+      "id": "b0203",
+      "source": "What's next",
+      "spans": []
+    },
+    {
+      "id": "b0204",
+      "source": "We plan to land all features into HF's infra, making the adapters unnecessary. This way, you'll be able to run everything with Harbor's built-in hf-sandbox environment.",
+      "spans": [
+        {
+          "start": 145,
+          "end": 155,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0205",
+      "source": "We've already made the code base more general, so that it works with any Harbor benchmark. We've already ran evals for Long-Horizon-Terminal-Bench and Terminal-Bench v4.1, more on that soon.",
+      "spans": [
+        {
+          "start": 23,
+          "end": 32,
+          "kind": "a",
+          "href": "https://github.com/NielsRogge/harbor-hf-jobs"
+        },
+        {
+          "start": 119,
+          "end": 146,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets/IntelligenceLab/Long-Horizon-Terminal-Bench"
+        },
+        {
+          "start": 151,
+          "end": 170,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets/harborframework/terminal-bench"
+        }
+      ]
+    },
+    {
+      "id": "b0206",
+      "source": "We also plan to evaluate the harness adapters trained in Introducing harness adapters.",
+      "spans": [
+        {
+          "start": 57,
+          "end": 85,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/harness-adapters-at-scale"
+        }
+      ]
+    },
+    {
+      "id": "b0207",
+      "source": "Openings: run your own benchmark this way",
+      "spans": []
+    },
+    {
+      "id": "b0208",
+      "source": "Nothing here is specific to PLE. Publish your tasks in Harbor format in a dataset, gated if the terms require it. Point the orchestrator at that dataset, with an org to bill and a private dataset for the traces. Build any images that can't be replayed with one kaniko Job per task. Then pick a harness and a model on Inference Providers, and read the traces in the dataset viewer while the run is still going.",
+      "spans": []
+    },
+    {
+      "id": "b0209",
+      "source": "If you evaluate a model or a harness this way, we'd love to hear what broke for you.",
+      "spans": []
+    },
+    {
+      "id": "b0210",
+      "source": "Acknowledgments and sources",
+      "spans": []
+    },
+    {
+      "id": "b0211",
+      "source": "Thanks to the authors of PLE for releasing a benchmark of real engineering work, with a public dev set, graders and a documented route for running it with Harbor, and to the Harbor maintainers for a task format and runtime that made an HF Jobs backend a matter of one environment class.",
+      "spans": []
+    },
+    {
+      "id": "b0212",
+      "source": "Benchmark:",
+      "spans": []
+    },
+    {
+      "id": "b0213",
+      "source": "R. Han, Y. Zhuang, A. Ray, H. Yu, Z. CuiZhu, G. Lee, Y. Ming, B. Roy, V. Sakalkar, V. Tirumalashetty, B. Gokturk, T. Pfister, C.-Y. Lee. PLE: Physical-Engineering's Last Exam, 2026. arXiv:2610.30537",
+      "spans": [
+        {
+          "start": 137,
+          "end": 174,
+          "kind": "em"
+        },
+        {
+          "start": 182,
+          "end": 198,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2610.30537"
+        }
+      ]
+    },
+    {
+      "id": "b0214",
+      "source": "PLE dev set (29 tasks, gated): google/physical-engineerings-last-exam, pinned at commit e0c21fa",
+      "spans": [
+        {
+          "start": 31,
+          "end": 69,
+          "kind": "a",
+          "href": "https://huggingface.co/datasets/google/physical-engineerings-last-exam"
+        },
+        {
+          "start": 88,
+          "end": 95,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0215",
+      "source": "PLE dev leaderboard, used for the harness versions, reasoning settings and reference scores quoted here: ple-bench.com/leaderboard",
+      "spans": [
+        {
+          "start": 105,
+          "end": 130,
+          "kind": "a",
+          "href": "https://ple-bench.com/leaderboard?set=dev"
+        }
+      ]
+    },
+    {
+      "id": "b0216",
+      "source": "Harnesses and framework:",
+      "spans": []
+    },
+    {
+      "id": "b0217",
+      "source": "Harbor 0.20.0: task format, orchestrator and the terminus-2 agent",
+      "spans": [
+        {
+          "start": 0,
+          "end": 6,
+          "kind": "a",
+          "href": "https://github.com/laude-institute/harbor"
+        },
+        {
+          "start": 49,
+          "end": 59,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0218",
+      "source": "Codex 0.162.1, the version on the PLE leaderboard",
+      "spans": [
+        {
+          "start": 0,
+          "end": 5,
+          "kind": "a",
+          "href": "https://github.com/openai/Codex"
+        }
+      ]
+    },
+    {
+      "id": "b0219",
+      "source": "Models:",
+      "spans": []
+    },
+    {
+      "id": "b0220",
+      "source": "Evaluated, through Inference Providers: zai-org/GLM-5.3-Flash (fireworks-ai), zai-org/GLM-5.3, tencent/Hy4 and tencent/Hy4-flash (deepinfra), thinkingmachines/Inkling-2-Small and thinkingmachines/Inkling-2-Mini (primeintellect)",
+      "spans": [
+        {
+          "start": 40,
+          "end": 61,
+          "kind": "a",
+          "href": "https://huggingface.co/zai-org/GLM-5.3-Flash"
+        },
+        {
+          "start": 78,
+          "end": 93,
+          "kind": "a",
+          "href": "https://huggingface.co/zai-org/GLM-5.3"
+        },
+        {
+          "start": 95,
+          "end": 106,
+          "kind": "a",
+          "href": "https://huggingface.co/tencent/Hy4"
+        },
+        {
+          "start": 111,
+          "end": 128,
+          "kind": "a",
+          "href": "https://huggingface.co/tencent/Hy4-flash"
+        },
+        {
+          "start": 142,
+          "end": 174,
+          "kind": "a",
+          "href": "https://huggingface.co/thinkingmachines/Inkling-2-Small"
+        },
+        {
+          "start": 179,
+          "end": 210,
+          "kind": "a",
+          "href": "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
+        }
+      ]
+    },
+    {
+      "id": "b0221",
+      "source": "Judge: Claude Opus 5.5 (Anthropic), the judge PLE's rubric and checks-judge graders are calibrated with",
+      "spans": [
+        {
+          "start": 24,
+          "end": 33,
+          "kind": "a",
+          "href": "https://www.anthropic.com/claude"
+        }
+      ]
+    },
+    {
+      "id": "b0222",
+      "source": "Hugging Face infrastructure:",
+      "spans": []
+    },
+    {
+      "id": "b0223",
+      "source": "HF Jobs and the Sandbox API in huggingface_hub 2.4.0",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/jobs-overview"
+        },
+        {
+          "start": 16,
+          "end": 23,
+          "kind": "code"
+        },
+        {
+          "start": 31,
+          "end": 46,
+          "kind": "a",
+          "href": "https://github.com/huggingface/huggingface_hub"
+        }
+      ]
+    },
+    {
+      "id": "b0224",
+      "source": "Inference Providers",
+      "spans": [
+        {
+          "start": 0,
+          "end": 19,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/inference-providers"
+        }
+      ]
+    },
+    {
+      "id": "b0225",
+      "source": "Session Trace format for the per-trial traces",
+      "spans": [
+        {
+          "start": 0,
+          "end": 20,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/hub/en/session-traces-format"
+        }
+      ]
+    },
+    {
+      "id": "b0226",
+      "source": "The Hub's container registry (cr.hf.co) for the world-task images",
+      "spans": [
+        {
+          "start": 30,
+          "end": 38,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0227",
+      "source": "huggingface_hub 2.5.0 sandbox network policies, (see adapter 1)",
+      "spans": [
+        {
+          "start": 0,
+          "end": 15,
+          "kind": "code"
+        },
+        {
+          "start": 22,
+          "end": 46,
+          "kind": "a",
+          "href": "https://huggingface.co/docs/huggingface_hub/main/en/guides/sandbox#sandboxes-without-internet-access"
+        }
+      ]
+    },
+    {
+      "id": "b0228",
+      "source": "Other tools:",
+      "spans": []
+    },
+    {
+      "id": "b0229",
+      "source": "kaniko for building images inside a Job",
+      "spans": [
+        {
+          "start": 0,
+          "end": 6,
+          "kind": "a",
+          "href": "https://github.com/GoogleContainerTools/kaniko"
+        }
+      ]
+    },
+    {
+      "id": "b0230",
+      "source": "Landlock for network confinement without extra privileges",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "a",
+          "href": "https://docs.kernel.org/userspace-api/landlock.html"
+        }
+      ]
+    },
+    {
+      "id": "b0231",
+      "source": "Related:",
+      "spans": []
+    },
+    {
+      "id": "b0232",
+      "source": "Introducing harness adapters, the companion post on training per-harness adapters",
+      "spans": [
+        {
+          "start": 0,
+          "end": 28,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/harness-adapters-at-scale"
+        }
+      ]
+    },
+    {
+      "id": "b0233",
+      "source": "All scores in this post come from our own runs (private traces and run archives in the evaluating org) and are reproducible from them with the scoring script in the code release.",
+      "spans": []
+    }
+  ],
+  "inlineContentBodyHash": "c9eb45629693489facf6b4db0c972e3640c55f7b7b0d456e2127b7a78bb15415",
+  "codeContent": [
+    {
+      "id": "c0001",
+      "source": "export HF_BILL_TO=<your-org> TRACES_REPO=<your-org>/<private-dataset>\nAGENT=Codex TASKS=<task ids> N_ATTEMPTS=3 N_CONCURRENT=29 scripts/launch_job.sh"
+    }
+  ],
+  "mediaLayoutVersion": 1,
+  "mediaLayoutBodyHash": "c9eb45629693489facf6b4db0c972e3640c55f7b7b0d456e2127b7a78bb15415",
+  "mediaLayout": [
+    {
+      "mediaId": "image_7690ef93b68ace3c",
+      "type": "image",
+      "afterBlockId": "b0005",
+      "order": 0
+    },
+    {
+      "mediaId": "image_c1479a2a776ceabd",
+      "type": "image",
+      "afterBlockId": "b0027",
+      "order": 1
+    },
+    {
+      "mediaId": "image_88ecd666cd3ca77e",
+      "type": "image",
+      "afterBlockId": "b0027",
+      "order": 2
+    },
+    {
+      "mediaId": "image_57b06cf87d9e862d",
+      "type": "image",
+      "afterBlockId": "b0109",
+      "order": 3
+    },
+    {
+      "mediaId": "image_e4deed86f04b5cdd",
+      "type": "image",
+      "afterBlockId": "b0109",
+      "order": 4
+    },
+    {
+      "mediaId": "image_b01576729d0ae7f8",
+      "type": "image",
+      "afterBlockId": "b0111",
+      "order": 5
+    },
+    {
+      "mediaId": "image_0315ddbb4f8b40a6",
+      "type": "image",
+      "afterBlockId": "b0111",
+      "order": 6
+    }
+  ],
+  "mediaLayoutUnplaced": [],
+  "mediaLayoutMatched": 7,
+  "mediaLayoutStatus": "complete",
+  "contentIntegrity": {
+    "sourceImages": 7,
+    "savedImages": 7,
+    "sourceImageOccurrences": 7,
+    "placedImageOccurrences": 7,
+    "sourceVideos": 0,
+    "savedVideos": 0,
+    "bodyTruncated": false,
+    "unsupportedEmbeds": [],
+    "status": "complete"
+  },
+  "mediaLayoutCheckedAt": "2026-12-04T08:02:20.597311Z",
+  "summaryZh": "本文来自Hugging Face，围绕“Evaluating agents entirely on the Hub”介绍Agent 技术方面的最新进展，重点涉及Agent。下方为系统保存的原文正文。",
+  "summaryGeneratedAt": "2026-12-04T08:03:05.420724Z",
+  "summaryModel": "extractive-translate-v1",
+  "articleKind": "page"
+}
