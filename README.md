@@ -5,16 +5,16 @@
 一个零后端、零运行费用的大模型行业情报站。它用 GitHub Actions 定时聚合公开信息源，将结果保存为 JSON，并通过 GitHub Pages 展示日、周、月三个维度的动态。
 
 <!-- resource-usage:start -->
-_自动更新：2026-11-30 14:54 UTC（每周一，由 `resource-usage.yml` 写入）_
+_自动更新：2026-12-07 14:41 UTC（每周一，由 `resource-usage.yml` 写入）_
 
 | 资源 | 当前 | 上限 | 余量 | 按近期增速预计可用 |
 | --- | --- | --- | --- | --- |
-| GitHub Pages 站点 | 650.5 MB | 1.0 GiB | 373.5 MB | 约 59 天 |
-| 仓库体积 | 1.3 GiB | 1.0 GiB（建议） | -320.8 MB | **已超出** |
-| 媒体文件 | 603.4 MB（4,307 个） | — | — | — |
-| 文章记录 | 14,147 篇（121.5 MB） | — | — | — |
+| GitHub Pages 站点 | 716.5 MB | 1.0 GiB | 307.5 MB | 约 42 天 |
+| 仓库体积 | 1.4 GiB | 1.0 GiB（建议） | -406.4 MB | **已超出** |
+| 媒体文件 | 668.8 MB（4,739 个） | — | — | — |
+| 文章记录 | 14,739 篇（125.8 MB） | — | — | — |
 
-近 14 天增速：站点 6.3 MB/天，仓库 9.8 MB/天。仓库超过 1 GiB 后 GitHub 会提示性能下降，硬性上限为 5.0 GiB；`.github/workflows/rewrite-history.yml` 每季度自动清理历史中的失效媒体。
+近 14 天增速：站点 7.3 MB/天，仓库 10.4 MB/天。仓库超过 1 GiB 后 GitHub 会提示性能下降，硬性上限为 5.0 GiB；`.github/workflows/rewrite-history.yml` 每季度自动清理历史中的失效媒体。
 <!-- resource-usage:end -->
 
 ## 关注范围
