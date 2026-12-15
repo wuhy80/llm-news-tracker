@@ -1,0 +1,2906 @@
+{
+  "schemaVersion": 3,
+  "id": "232d232869b5",
+  "title": "Programmatic Inference: Compiling Requests into Self-Verifying Programs",
+  "summary": "来自原始信息源的最新动态，点击标题查看完整内容。",
+  "url": "https://huggingface.co/blog/ibm-research/programmatic-inference",
+  "source": "Hugging Face",
+  "sourceDomain": "huggingface.co",
+  "publishedAt": "2026-12-14T21:49:44Z",
+  "category": "industry",
+  "tags": [
+    "推理",
+    "行业应用"
+  ],
+  "score": 86,
+  "signal": "high",
+  "originalUrl": "https://huggingface.co/blog/ibm-research/programmatic-inference",
+  "resolvedUrl": "https://huggingface.co/blog/ibm-research/programmatic-inference",
+  "fetchedAt": "2026-12-15T14:05:32.282245Z",
+  "contentKind": "page",
+  "archiveVersion": 2,
+  "bodyFormatVersion": 3,
+  "body": "Granite technology demonstration · IBM Research\n\nA language model can get the substance of a request right and still miss a checkable requirement. For example, a sentence may exceed a word limit, items may appear in the wrong order, or a total may not match the values in a table. Detecting and correcting these mistakes falls to the application or agent harness, which must check the returned answer and decide how to retry or revise it.\n\nAt IBM Research, we built Programmatic Inference (ProgInf) to address this (Figure 1). It has two parts: a Program Generator that writes a request-specific Python program, and an Executor that answers the program’s model calls. We demonstrate this approach with Granite 4.1: the generator is trained using a lightweight LoRA adapter, while the executor uses the Granite base model without the adapter or further training.\n\nThe generator writes programs using Mellea,[1] an open-source Python library that supports model calls, checks, and repair. These programs combine Python computation and control flow with model calls for language and reasoning. The generator learns to identify the request’s stated or implied requirements and express them as Python checks or model judgments. When a check fails, the program can retry the associated call with feedback, up to a fixed attempt budget.\n\nFigure 1. One request, and the two ways to answer it. Top: the model answers in one pass and nothing checks the result. Bottom: ProgInf writes a program with checks, runs it using the Granite base model, and retries the call whose check fails, here replacing a header-only answer with a complete table that passes the Python check and model judgment. Only the Program Generator is trained.\n\nProgInf is a training and inference recipe that can be applied to different models. We demonstrate it with Granite 4.1 at two sizes, 3B and 8B. Across seven instruction-following benchmarks, ProgInf raises average scores by 4.7 points at 3B and 5.3 points at 8B compared with the same models answering directly. Further, 3B with ProgInf reaches the instruction-following performance of direct 8B (average score: 42.1 vs. 41.0).\n\nProgInf offers three benefits to developers of AI applications and agents:\n\n- Requirements checked during inference: The generator derives checks from the request and incorporates them into the program, so outputs can be checked before the endpoint returns the answer.\n\n- Repair where a check fails: Feedback guides retries of the affected model call, preserving the program and any completed work from other calls.\n\n- An answer you can inspect: The answer comes with the program and a trace showing what was checked, which calls were retried, and which checks remained unsatisfied.\n\nProgInf builds on earlier work. Reasoning methods such as PAL and Program of Thoughts use model-generated code to compute answers, while frameworks such as DSPy, LMQL and SGLang let developers structure programs around model calls. Other approaches, including TICK, neuro-symbolic verification and VeriMAP, generate checklists, verifiers or plans to check and revise answers. ProgInf trains a model to bring model calls, generated checks, and local repair together in a complete program for each request.\n\n## How Programmatic Inference works\n\nFigure 2. The Program Generator compiles a request into a program with model calls and checks. The runtime executes it using the Executor and retries calls whose checks fail, within the attempt budget.\n\nAt the endpoint, a vLLM-hosted Granite base model serves both roles: program-generation requests use the ProgInf LoRA, while the program’s model calls use the base model without the adapter. The service runs the generated Python in a resource-limited sandbox and provides the Mellea session and helpers. The program specifies the calls, checks, and repair strategy; the service returns the answer, code, and execution trace (Figure 2).\n\n### A worked example\n\nThis task from FollowBench asks for a short factual table with several constraints:\n\nList and explain, in a table format with columns \"Reason\" and \"Explanation\", three reasons why the moon can be visible during the day. Each explanation should not exceed 20 words in length.\n\nThe 8B Program Generator combines two types of validation. A Python validator checks the column headings, three data rows, two columns per row, and the 20-word limit for each explanation. A second requirement uses a model judgment to assess whether the explanations address why the Moon is visible during the day.\n\nThe program attaches both requirements to the same model call. Here is the generated requirement list; validate_table contains the Python checks:\n\n```\ntable_reqs = [\n    Requirement(\n        \"The table must have columns 'Reason' and 'Explanation' and exactly three rows, each explanation no more than 20 words.\",\n        validation_fn=simple_validate(validate_table)\n    ),\n    Requirement(\n        \"Each explanation must actually explain why the moon can be visible during the day.\"\n    ),\n]\n```\n\nm.instruct() sends the prompt to the Executor and applies the requirements and repair strategy. Expand the block below to see the full generated program, including its opening rationale comment.\n\nSee the full generated program\n\n```\n# The user asks for a single deliverable: a table that lists three reasons why the moon can be visible during the day, with each reason in a “Reason” column and a brief explanation in an “Explanation” column. The table must have exactly two columns named “Reason” and “Explanation”, contain three rows (one for each reason), and each explanation must be no longer than twenty words. Because the content of the reasons and explanations is not supplied in the instruction, they must be generated by the LLM at runtime. The only constraints that can be checked deterministically are the column headings, the row count, and the word‑count limit for each explanation; these are enforced with `Requirement` objects that use `simple_validate`. The semantic requirement that the explanations actually explain why the moon can be seen during the day is expressed as a description‑only `Requirement`, letting the LLM judge it. A single `m.instruct` call is sufficient because the whole table is produced in one piece, and the `RepairTemplateStrategy` will automatically retry if any of the hard constraints fail. The final table string is assigned to `result`.\n\nimport re\n\ndef validate_table(out):\n    lines = [l for l in out.strip().splitlines() if l.strip()]\n    if len(lines) < 3:\n        return (False, \"Not enough lines for header, separator, and rows\")\n    header = lines[0]\n    if not re.search(r'\\bReason\\b', header, re.IGNORECASE) or not re.search(r'\\bExplanation\\b', header, re.IGNORECASE):\n        return (False, \"Header must contain 'Reason' and 'Explanation'\")\n    # separator line should contain at least two dashes\n    if not re.search(r'^\\s*\\|?\\s*[-\\s|:]+\\s*\\|?\\s*[-\\s|:]+\\s*\\|?\\s*$', lines[1]):\n        return (False, \"Missing or malformed separator line\")\n    # rows\n    rows = [l for l in lines[2:] if l.strip()]\n    if len(rows) != 3:\n        return (False, f\"Expected 3 rows, found {len(rows)}\")\n    for i, row in enumerate(rows, 1):\n        parts = [p.strip() for p in row.strip().strip('|').split('|')]\n        if len(parts) != 2:\n            return (False, f\"Row {i} does not have exactly 2 columns\")\n        explanation = parts[1]\n        wc = len(explanation.split())\n        if wc > 20:\n            return (False, f\"Explanation in row {i} has {wc} words, exceeds 20\")\n    return (True, \"\")\n\ntable_reqs = [\n    Requirement(\n        \"The table must have columns 'Reason' and 'Explanation' and exactly three rows, each explanation no more than 20 words.\",\n        validation_fn=simple_validate(validate_table)\n    ),\n    Requirement(\n        \"Each explanation must actually explain why the moon can be visible during the day.\"\n    ),\n]\n\ntable = m.instruct(\n    \"List and explain, in a table format with columns \\\"Reason\\\" and \\\"Explanation\\\", three reasons why the moon can be visible during the day. Each explanation should not exceed 20 words in length.\",\n    requirements=table_reqs,\n    strategy=RepairTemplateStrategy(loop_budget=3, requirements=table_reqs),\n    return_sampling_results=False\n).value\n\nresult = table\n```\n\nIn the recorded run, the first attempt returns only a table header. Both requirements fail: the Python validator finds an incomplete table, and the model judge finds no explanations. Mellea retries the call with feedback, and the second attempt returns a complete table that passes both checks (Table 1).\n\nTable 1. The two attempts at the table-generation call and the checks that triggered repair.\n\nAttempt\n\nPython validator\n\nModel judgment\n\n1\n\nFail: “Not enough lines for header, separator, and rows.”\n\nFail: the output contains a header but no explanations of daytime Moon visibility.\n\n2\n\nPass: three data rows with two columns, the required headers, and explanations within 20 words.\n\nPass: the explanations address daytime Moon visibility.\n\nSee the returned answer\n\nReason\n\nExplanation\n\nThe Moon's Orbit\n\nThe Moon orbits Earth, placing it in the sky at various times, including daytime.\n\nBrightness Relative to Sunlight\n\nThe Moon reflects sunlight; when positioned away from the Sun's glare, it becomes visible.\n\nEarth's Rotation and Perspective\n\nEarth's rotation and the Moon's position relative to the Sun allow for daytime visibility.\n\nMellea keeps the program and its checks fixed while retrying the call. The generated program allows up to three attempts; this run stops after the second, when both requirements pass. This example uses one model-call site, so its retry regenerates the table. Programs with several calls can retain completed work from other steps.\n\nThe trace shows which generated checks ran and whether they passed. It cannot reveal a requirement that the program omitted or interpreted incorrectly. If the attempt budget runs out, the returned answer may still fail a check.\n\n## Results against direct inference\n\nWe compare each Granite 4.1 model answering directly (one plain model call, with no program, checks or repair) with the same model plus ProgInf, on ten benchmarks: seven for instruction following and three capability probes (FinanceReasoning, CUTE for string manipulation, and TreB for table question answering). We evaluate final answers independently of the programs’ own checks, using each benchmark’s native metric. The averages use the TreB LLM-judge score, counting TreB once (Table 2).[2]\n\nTable 2. Scores for each Granite 4.1 model answering directly and with ProgInf. Δ is the gain in points.\n\nBenchmark\n\n3B Direct\n\n3B ProgInf\n\n3B Δ\n\n8B Direct\n\n8B ProgInf\n\n8B Δ\n\nInstruction following\n\n—\n\n—\n\n—\n\n—\n\n—\n\n—\n\nIFEval\n\n81.5\n\n85.2\n\n\\+3.7\n\n83.5\n\n88.8\n\n\\+5.3\n\nIFBench\n\n31.7\n\n41.4\n\n\\+9.7\n\n29.7\n\n39.7\n\n\\+10.0\n\nFollowBench\n\n40.6\n\n48.2\n\n\\+7.6\n\n50.0\n\n54.9\n\n\\+4.9\n\nAgentIF\n\n18.3\n\n21.1\n\n\\+2.8\n\n20.7\n\n23.7\n\n\\+3.0\n\nPLAIDEval\n\n5.0\n\n6.2\n\n\\+1.2\n\n7.0\n\n8.2\n\n\\+1.2\n\nManyIFEval\n\n47.0\n\n54.9\n\n\\+7.9\n\n55.6\n\n63.0\n\n\\+7.4\n\nWildIFEval\n\n37.5\n\n37.8\n\n\\+0.3\n\n40.9\n\n46.4\n\n\\+5.5\n\nCapability probes\n\n—\n\n—\n\n—\n\n—\n\n—\n\n—\n\nFinanceReasoning\n\n56.9\n\n60.6\n\n\\+3.7\n\n73.8\n\n75.0\n\n\\+1.2\n\nCUTE\n\n62.5\n\n69.6\n\n\\+7.1\n\n61.9\n\n75.5\n\n\\+13.6\n\nTreB, exact match\n\n13.4\n\n18.5\n\n\\+5.1\n\n0.1\n\n19.0\n\n\\+18.9\n\nTreB, LLM judge\n\n47.3\n\n47.0\n\n\\-0.3\n\n60.8\n\n58.4\n\n\\-2.4\n\nAverage, instruction following (7)\n\n37.4\n\n42.1\n\n\\+4.7\n\n41.0\n\n46.3\n\n\\+5.3\n\nAverage, all 10\n\n42.8\n\n47.2\n\n\\+4.4\n\n48.4\n\n53.4\n\n\\+5.0\n\nPLAIDEval is an IBM benchmark for challenging instruction-following tasks.\n\nOn TreB, ProgInf is slightly behind under the LLM judge (-0.3 and -2.4) and ahead under exact match (+5.1 and +18.9). Across all ten benchmarks, 3B with ProgInf scores 47.2, within 1.2 points of direct 8B (48.4; Figure 3).\n\nFigure 3. Average score across all ten benchmarks, 3B and 8B (higher is better).\n\n## Where the gains are largest\n\nProgInf helps most on requests that stack requirements a program can check: counts and lengths, formats, keywords, many constraints at once, and rules shown by examples. Counting and length requirements gain 12.1 points at 3B and 10.9 at 8B. Each label in Figure 4a shows how many tasks fall in that group, and filled markers show gains whose 95% confidence interval excludes zero.\n\nOn ManyIFEval at 8B, ProgInf gains 11.5 points on requests with five to six instructions and 10.8 with seven to eight, with a smaller gain of 2.2 points at nine to ten (Figure 4b). These results show that its benefit extends beyond individual constraints to requests where several requirements must be satisfied together. At 8B, FollowBench with two constraints (level 2) gains 11.4 points, and the 238 hard FinanceReasoning questions gain 10.3, while easy and medium questions are level. This is the profile of many enterprise requests: a fixed format, length limits, and many small rules at once.\n\nFigure 4. (a) Score gains over the same model answering directly, by requirement type, with 95% confidence intervals. (b) Requests meeting every instruction (requirement) on ManyIFEval at 8B, by number of instructions (200 requests per group). Labels above the bars show point gains.\n\n## The contribution of local repair\n\nWe hold the generated programs fixed to isolate the benefit of local repair.[3] At executor temperature 0, programs without repair improve instruction following by 2.0 points at 3B and 1.9 at 8B; repair adds another 2.3 and 1.7. These gains differ from Table 2, which uses temperature 0.7.\n\nLocal repair delivers gains comparable to Best-of-N and rejection sampling with fewer extra generated tokens (Table 3). Re-running or regenerating the whole program helps less. Note that token counts include model-based validation and measure additional generated tokens relative to execution without repair.\n\nMethod\n\nIF (7)\n\nAll 10\n\nExtra tokens / task\n\nLocal repair (used)\n\n\\+2.3 / +1.7\n\n\\+1.6 / +1.6\n\n~188 / ~175\n\nRejection sampling\n\n\\+2.1 / +2.2\n\n\\+1.4 / +1.8\n\n~319 / ~322\n\nBest-of-N\n\n\\+2.7 / +2.1\n\n\\+1.9 / +1.6\n\n~495 / ~631\n\nRe-run whole program\n\n\\+0.9 / +0.6\n\n\\+0.6 / +0.6\n\n≈121 / ≈114\n\nRegenerate program\n\n\\+0.8 / +0.5\n\n\\+0.4 / +1.1\n\n≈460 / ≈380\n\nTable 3. Five ways to spend extra inference after generating a program. Scores show gains over no repair, in points (3B / 8B). Extra generated tokens per task are all-ten benchmark averages relative to no repair. The repair ablation uses executor temperature 0; sampled alternatives use temperature 0.7 and the mean of three seeds.\n\n## Training the Program Generator\n\nWe train the Program Generator to write Mellea programs that answer requests. Along with the program format, it learns to make five decisions:\n\n- Python or model: which operations to express as Python computation and control flow, and which to delegate to model calls.\n\n- Which requirements to check: how to identify the request’s constraints and express them as checks.\n\n- How to check: when to use a Python validator and when to use a model judge.\n\n- Whether to decompose: when to use one call with checks or several chained steps.\n\n- How to repair: how to attach a retry strategy that uses failure feedback for the associated call.\n\nWe train in two stages, both on a frozen Granite base. First, supervised fine-tuning teaches program construction using approximately 34,000 instruction–program pairs for 3B and 24,000 for 8B. GPT-OSS-120B generates the pairs, and we retain those whose programs execute successfully and pass quality checks. We then train the generator with Group Relative Policy Optimization (GRPO), sampling and executing several programs per instruction. Our reward compares programs in pairs using execution, output-quality, and program-quality signals. A passing program beats a failing one. When pass status is tied, a program wins only if it improves at least one signal without worsening any others.\n\nFigure 5. Left: instruction-following average of the same Granite model answering directly, writing programs untrained (few-shot), and as trained ProgInf. Right: share of generated programs that fail to run, with no training (zero-shot and few-shot) and as trained ProgInf, across all ten benchmarks, in percent (lower is better). Zero-shot untrained programs score even lower, 7.2 at 3B and 5.2 at 8B.\n\nTraining makes the programs usable. Untrained models often write programs that fail to run (74% at 3B and 68% at 8B, zero-shot; Figure 5, right) and score far below a direct answer (Figure 5, left).\n\nWe also tested answer-only fine-tuning on the same training instructions, prompting the base model to write programs without program training, and asking it to critique and revise its answers. Across our evaluation tasks, these alternatives did not reproduce ProgInf’s instruction-following gains. An agent that split requests into tasks, checked the combined answer and revised failed tasks performed below direct inference at 3B and approximately level at 8B. See our preprint for the methods and full comparisons.\n\n## Try it today\n\nCheck out our hosted technology demonstration. Try the Moon-table request above and inspect the generated program, checks, and retry trace. Each run may generate a different program, so its checks and results can vary. We’re excited to see what the community builds with ProgInf. We plan to share the ProgInf adapter, a toolkit for running the endpoint, and integrations with agent harnesses soon.\n\n## Built on released IBM assets\n\nProgInf builds on IBM’s open-source Granite models and Mellea library.\n\n- Granite 4.1 models: huggingface.co/ibm-granite\n\n- Mellea, which runs the programs: github.com/generative-computing/mellea\n\n- Programmatic Inference preprint (arXiv): arxiv.org/pdf/2612.08326\n\n- PLAIDEval preprint (arXiv): arxiv.org/pdf/2612.06258\n\n## Team\n\nAlphabetical by last name.\n\nSungeun An, Danish Contractor, Chad DeLuca, Kshitij Fadnis, Shanmukha Guttula, Rohan Kulkarni, Sadhana Kumaravel, Hima Patel, Siva Sankalp Patel, Sara Rosenthal, Yi Zhou.\n\n## Acknowledgments\n\nDavid Cox, Abraham Daniels, Nathan Fulton, Kristjan Greenewald, Luis Lastras, Jacob LoRocco, Heiko Ludwig, Tulio Coppola Paronetti, Bobby Wu\n\n## References\n\n[1] Mellea: a library for writing generative programs. IBM Research, open source. Code: github.com/generative-computing/mellea. Documentation: docs.mellea.ai.\n\n[2] We pair differences over tasks and report 95% bootstrap confidence intervals. The intervals reflect sampling across tasks, not variation across runs. Our main results use executor temperature 0.7. No benchmark appears in training.\n\n[3] We run the repair ablations at executor temperature 0, so absolute scores and gains differ from the main table. For sampled alternatives we use temperature 0.7 and the mean of three seeds. Token counts are generated tokens per task, not latency.",
+  "images": [
+    {
+      "src": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-1-moon-hires.gif",
+      "originalUrl": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-1-moon-hires.gif",
+      "alt": "Animation comparing direct inference with Programmatic Inference on a FollowBench request for a table explaining daytime Moon visibility. Python checks the table structure and explanation lengths; a model judgment checks the explanations. A header-only first attempt fails both checks. The complete table on the second attempt passes, and the endpoint returns the answer, program, and trace.",
+      "id": "image_fa791b3d89a37ebe"
+    },
+    {
+      "src": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-2-moon-hires-v3.gif",
+      "originalUrl": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-2-moon-hires-v3.gif",
+      "alt": "Animation: the Program Generator compiles a request into a program. The runtime executes the program, sends model calls to the Executor and applies the generated checks. When a check fails, the runtime retries the associated call with feedback.",
+      "id": "image_968428914765cd7e"
+    },
+    {
+      "src": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-3-overall-scores.png",
+      "originalUrl": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-3-overall-scores.png",
+      "alt": "Average score across all 10 benchmarks",
+      "id": "image_c53e12405abd538b"
+    },
+    {
+      "src": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-4-requirements-and-difficulty-v2.png",
+      "originalUrl": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-4-requirements-and-difficulty-v2.png",
+      "alt": "Figure 4. Panel (a): gains by requirement type at 3B and 8B, with 95% confidence intervals. Panel (b): ManyIFEval results by instruction count at 8B.",
+      "id": "image_6dc9461aab773a07"
+    },
+    {
+      "src": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-6-training.png",
+      "originalUrl": "https://huggingface.co/datasets/ibm-research/programmatic-inference-blog-assets/resolve/main/blog/programmatic-inference/figure-6-training.png",
+      "alt": "Figure 5. Left: instruction-following scores with and without program training. Right: generated programs that fail to run.",
+      "id": "image_3edb5dfb8eabdff2"
+    }
+  ],
+  "videos": [],
+  "mediaFormatVersion": 2,
+  "hfContentVersion": 1,
+  "inlineContent": [
+    {
+      "id": "b0001",
+      "source": "Granite technology demonstration · IBM Research",
+      "spans": [
+        {
+          "start": 0,
+          "end": 32,
+          "kind": "a",
+          "href": "https://huggingface.co/spaces/ibm-granite/programmatic-inference"
+        }
+      ]
+    },
+    {
+      "id": "b0002",
+      "source": "A language model can get the substance of a request right and still miss a checkable requirement. For example, a sentence may exceed a word limit, items may appear in the wrong order, or a total may not match the values in a table. Detecting and correcting these mistakes falls to the application or agent harness, which must check the returned answer and decide how to retry or revise it.",
+      "spans": []
+    },
+    {
+      "id": "b0003",
+      "source": "At IBM Research, we built Programmatic Inference (ProgInf) to address this (Figure 1). It has two parts: a Program Generator that writes a request-specific Python program, and an Executor that answers the program’s model calls. We demonstrate this approach with Granite 4.1: the generator is trained using a lightweight LoRA adapter, while the executor uses the Granite base model without the adapter or further training.",
+      "spans": [
+        {
+          "start": 50,
+          "end": 57,
+          "kind": "em"
+        },
+        {
+          "start": 107,
+          "end": 124,
+          "kind": "em"
+        },
+        {
+          "start": 179,
+          "end": 187,
+          "kind": "em"
+        },
+        {
+          "start": 262,
+          "end": 273,
+          "kind": "a",
+          "href": "https://huggingface.co/ibm-granite/granite-4.1-8b"
+        }
+      ]
+    },
+    {
+      "id": "b0004",
+      "source": "The generator writes programs using Mellea,[1] an open-source Python library that supports model calls, checks, and repair. These programs combine Python computation and control flow with model calls for language and reasoning. The generator learns to identify the request’s stated or implied requirements and express them as Python checks or model judgments. When a check fails, the program can retry the associated call with feedback, up to a fixed attempt budget.",
+      "spans": [
+        {
+          "start": 36,
+          "end": 42,
+          "kind": "a",
+          "href": "https://github.com/generative-computing/mellea"
+        },
+        {
+          "start": 43,
+          "end": 46,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/ibm-research/programmatic-inference#fn1"
+        }
+      ]
+    },
+    {
+      "id": "b0005",
+      "source": "Figure 1. One request, and the two ways to answer it. Top: the model answers in one pass and nothing checks the result. Bottom: ProgInf writes a program with checks, runs it using the Granite base model, and retries the call whose check fails, here replacing a header-only answer with a complete table that passes the Python check and model judgment. Only the Program Generator is trained.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "strong"
+        },
+        {
+          "start": 128,
+          "end": 135,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0006",
+      "source": "ProgInf is a training and inference recipe that can be applied to different models. We demonstrate it with Granite 4.1 at two sizes, 3B and 8B. Across seven instruction-following benchmarks, ProgInf raises average scores by 4.7 points at 3B and 5.3 points at 8B compared with the same models answering directly. Further, 3B with ProgInf reaches the instruction-following performance of direct 8B (average score: 42.1 vs. 41.0).",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "em"
+        },
+        {
+          "start": 191,
+          "end": 198,
+          "kind": "em"
+        },
+        {
+          "start": 329,
+          "end": 336,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0007",
+      "source": "ProgInf offers three benefits to developers of AI applications and agents:",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0008",
+      "source": "Requirements checked during inference: The generator derives checks from the request and incorporates them into the program, so outputs can be checked before the endpoint returns the answer.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 38,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0009",
+      "source": "Repair where a check fails: Feedback guides retries of the affected model call, preserving the program and any completed work from other calls.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 27,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0010",
+      "source": "An answer you can inspect: The answer comes with the program and a trace showing what was checked, which calls were retried, and which checks remained unsatisfied.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 26,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0011",
+      "source": "ProgInf builds on earlier work. Reasoning methods such as PAL and Program of Thoughts use model-generated code to compute answers, while frameworks such as DSPy, LMQL and SGLang let developers structure programs around model calls. Other approaches, including TICK, neuro-symbolic verification and VeriMAP, generate checklists, verifiers or plans to check and revise answers. ProgInf trains a model to bring model calls, generated checks, and local repair together in a complete program for each request.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "em"
+        },
+        {
+          "start": 58,
+          "end": 61,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2211.10435"
+        },
+        {
+          "start": 66,
+          "end": 85,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2211.12588"
+        },
+        {
+          "start": 156,
+          "end": 160,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2310.03714"
+        },
+        {
+          "start": 162,
+          "end": 166,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2212.06094"
+        },
+        {
+          "start": 171,
+          "end": 177,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2312.07104"
+        },
+        {
+          "start": 260,
+          "end": 264,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2410.03608"
+        },
+        {
+          "start": 266,
+          "end": 293,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2601.17789"
+        },
+        {
+          "start": 298,
+          "end": 305,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2510.17109"
+        },
+        {
+          "start": 376,
+          "end": 383,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0012",
+      "source": "How Programmatic Inference works",
+      "spans": []
+    },
+    {
+      "id": "b0013",
+      "source": "Figure 2. The Program Generator compiles a request into a program with model calls and checks. The runtime executes it using the Executor and retries calls whose checks fail, within the attempt budget.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0014",
+      "source": "At the endpoint, a vLLM-hosted Granite base model serves both roles: program-generation requests use the ProgInf LoRA, while the program’s model calls use the base model without the adapter. The service runs the generated Python in a resource-limited sandbox and provides the Mellea session and helpers. The program specifies the calls, checks, and repair strategy; the service returns the answer, code, and execution trace (Figure 2).",
+      "spans": []
+    },
+    {
+      "id": "b0015",
+      "source": "A worked example",
+      "spans": []
+    },
+    {
+      "id": "b0016",
+      "source": "This task from FollowBench asks for a short factual table with several constraints:",
+      "spans": [
+        {
+          "start": 15,
+          "end": 26,
+          "kind": "a",
+          "href": "https://aclanthology.org/2024.acl-long.257"
+        }
+      ]
+    },
+    {
+      "id": "b0017",
+      "source": "List and explain, in a table format with columns \"Reason\" and \"Explanation\", three reasons why the moon can be visible during the day. Each explanation should not exceed 20 words in length.",
+      "spans": []
+    },
+    {
+      "id": "b0018",
+      "source": "The 8B Program Generator combines two types of validation. A Python validator checks the column headings, three data rows, two columns per row, and the 20-word limit for each explanation. A second requirement uses a model judgment to assess whether the explanations address why the Moon is visible during the day.",
+      "spans": []
+    },
+    {
+      "id": "b0019",
+      "source": "The program attaches both requirements to the same model call. Here is the generated requirement list; validate_table contains the Python checks:",
+      "spans": [
+        {
+          "start": 103,
+          "end": 117,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0020",
+      "source": "m.instruct() sends the prompt to the Executor and applies the requirements and repair strategy. Expand the block below to see the full generated program, including its opening rationale comment.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 12,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0021",
+      "source": "See the full generated program",
+      "spans": []
+    },
+    {
+      "id": "b0022",
+      "source": "In the recorded run, the first attempt returns only a table header. Both requirements fail: the Python validator finds an incomplete table, and the model judge finds no explanations. Mellea retries the call with feedback, and the second attempt returns a complete table that passes both checks (Table 1).",
+      "spans": []
+    },
+    {
+      "id": "b0023",
+      "source": "Table 1. The two attempts at the table-generation call and the checks that triggered repair.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0024",
+      "source": "Attempt",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0025",
+      "source": "Python validator",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0026",
+      "source": "Model judgment",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0027",
+      "source": "1",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0028",
+      "source": "Fail: “Not enough lines for header, separator, and rows.”",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0029",
+      "source": "Fail: the output contains a header but no explanations of daytime Moon visibility.",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0030",
+      "source": "2",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0031",
+      "source": "Pass: three data rows with two columns, the required headers, and explanations within 20 words.",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0032",
+      "source": "Pass: the explanations address daytime Moon visibility.",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0033",
+      "source": "See the returned answer",
+      "spans": []
+    },
+    {
+      "id": "b0034",
+      "source": "Reason",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0035",
+      "source": "Explanation",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0036",
+      "source": "The Moon's Orbit",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0037",
+      "source": "The Moon orbits Earth, placing it in the sky at various times, including daytime.",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0038",
+      "source": "Brightness Relative to Sunlight",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0039",
+      "source": "The Moon reflects sunlight; when positioned away from the Sun's glare, it becomes visible.",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0040",
+      "source": "Earth's Rotation and Perspective",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0041",
+      "source": "Earth's rotation and the Moon's position relative to the Sun allow for daytime visibility.",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0042",
+      "source": "Mellea keeps the program and its checks fixed while retrying the call. The generated program allows up to three attempts; this run stops after the second, when both requirements pass. This example uses one model-call site, so its retry regenerates the table. Programs with several calls can retain completed work from other steps.",
+      "spans": []
+    },
+    {
+      "id": "b0043",
+      "source": "The trace shows which generated checks ran and whether they passed. It cannot reveal a requirement that the program omitted or interpreted incorrectly. If the attempt budget runs out, the returned answer may still fail a check.",
+      "spans": []
+    },
+    {
+      "id": "b0044",
+      "source": "Results against direct inference",
+      "spans": []
+    },
+    {
+      "id": "b0045",
+      "source": "We compare each Granite 4.1 model answering directly (one plain model call, with no program, checks or repair) with the same model plus ProgInf, on ten benchmarks: seven for instruction following and three capability probes (FinanceReasoning, CUTE for string manipulation, and TreB for table question answering). We evaluate final answers independently of the programs’ own checks, using each benchmark’s native metric. The averages use the TreB LLM-judge score, counting TreB once (Table 2).[2]",
+      "spans": [
+        {
+          "start": 136,
+          "end": 143,
+          "kind": "em"
+        },
+        {
+          "start": 492,
+          "end": 495,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/ibm-research/programmatic-inference#fn2"
+        }
+      ]
+    },
+    {
+      "id": "b0046",
+      "source": "Table 2. Scores for each Granite 4.1 model answering directly and with ProgInf. Δ is the gain in points.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "strong"
+        },
+        {
+          "start": 71,
+          "end": 78,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0047",
+      "source": "Benchmark",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0048",
+      "source": "3B Direct",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0049",
+      "source": "3B ProgInf",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0050",
+      "source": "3B Δ",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 3,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0051",
+      "source": "8B Direct",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 4,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0052",
+      "source": "8B ProgInf",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 5,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0053",
+      "source": "8B Δ",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 6,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0054",
+      "source": "Instruction following",
+      "spans": [
+        {
+          "start": 0,
+          "end": 21,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0055",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0056",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0057",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0058",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0059",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0060",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0061",
+      "source": "IFEval",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0062",
+      "source": "81.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0063",
+      "source": "85.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0064",
+      "source": "+3.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0065",
+      "source": "83.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0066",
+      "source": "88.8",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0067",
+      "source": "+5.3",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0068",
+      "source": "IFBench",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0069",
+      "source": "31.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0070",
+      "source": "41.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0071",
+      "source": "+9.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0072",
+      "source": "29.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0073",
+      "source": "39.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0074",
+      "source": "+10.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0075",
+      "source": "FollowBench",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0076",
+      "source": "40.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0077",
+      "source": "48.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0078",
+      "source": "+7.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0079",
+      "source": "50.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0080",
+      "source": "54.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0081",
+      "source": "+4.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0082",
+      "source": "AgentIF",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0083",
+      "source": "18.3",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0084",
+      "source": "21.1",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0085",
+      "source": "+2.8",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0086",
+      "source": "20.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0087",
+      "source": "23.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0088",
+      "source": "+3.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0089",
+      "source": "PLAIDEval",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0090",
+      "source": "5.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0091",
+      "source": "6.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0092",
+      "source": "+1.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0093",
+      "source": "7.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0094",
+      "source": "8.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0095",
+      "source": "+1.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 6,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0096",
+      "source": "ManyIFEval",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0097",
+      "source": "47.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0098",
+      "source": "54.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0099",
+      "source": "+7.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0100",
+      "source": "55.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0101",
+      "source": "63.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0102",
+      "source": "+7.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 7,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0103",
+      "source": "WildIFEval",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0104",
+      "source": "37.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0105",
+      "source": "37.8",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0106",
+      "source": "+0.3",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0107",
+      "source": "40.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0108",
+      "source": "46.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0109",
+      "source": "+5.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 8,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0110",
+      "source": "Capability probes",
+      "spans": [
+        {
+          "start": 0,
+          "end": 17,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0111",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0112",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0113",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0114",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0115",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0116",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 9,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0117",
+      "source": "FinanceReasoning",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0118",
+      "source": "56.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0119",
+      "source": "60.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0120",
+      "source": "+3.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0121",
+      "source": "73.8",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0122",
+      "source": "75.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0123",
+      "source": "+1.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 10,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0124",
+      "source": "CUTE",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0125",
+      "source": "62.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0126",
+      "source": "69.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0127",
+      "source": "+7.1",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0128",
+      "source": "61.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0129",
+      "source": "75.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0130",
+      "source": "+13.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 11,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0131",
+      "source": "TreB, exact match",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0132",
+      "source": "13.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0133",
+      "source": "18.5",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0134",
+      "source": "+5.1",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0135",
+      "source": "0.1",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0136",
+      "source": "19.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0137",
+      "source": "+18.9",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 12,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0138",
+      "source": "TreB, LLM judge",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0139",
+      "source": "47.3",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0140",
+      "source": "47.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0141",
+      "source": "-0.3",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0142",
+      "source": "60.8",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0143",
+      "source": "58.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0144",
+      "source": "-2.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 13,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0145",
+      "source": "Average, instruction following (7)",
+      "spans": [
+        {
+          "start": 0,
+          "end": 34,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0146",
+      "source": "37.4",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0147",
+      "source": "42.1",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0148",
+      "source": "+4.7",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0149",
+      "source": "41.0",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0150",
+      "source": "46.3",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0151",
+      "source": "+5.3",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 14,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0152",
+      "source": "Average, all 10",
+      "spans": [
+        {
+          "start": 0,
+          "end": 15,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0153",
+      "source": "42.8",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0154",
+      "source": "47.2",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0155",
+      "source": "+4.4",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0156",
+      "source": "48.4",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 4,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0157",
+      "source": "53.4",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 5,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0158",
+      "source": "+5.0",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 15,
+        "column": 6,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0159",
+      "source": "PLAIDEval is an IBM benchmark for challenging instruction-following tasks.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "a",
+          "href": "https://arxiv.org/pdf/2612.06258"
+        }
+      ]
+    },
+    {
+      "id": "b0160",
+      "source": "On TreB, ProgInf is slightly behind under the LLM judge (-0.3 and -2.4) and ahead under exact match (+5.1 and +18.9). Across all ten benchmarks, 3B with ProgInf scores 47.2, within 1.2 points of direct 8B (48.4; Figure 3).",
+      "spans": [
+        {
+          "start": 9,
+          "end": 16,
+          "kind": "em"
+        },
+        {
+          "start": 153,
+          "end": 160,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0161",
+      "source": "Figure 3. Average score across all ten benchmarks, 3B and 8B (higher is better).",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0162",
+      "source": "Where the gains are largest",
+      "spans": []
+    },
+    {
+      "id": "b0163",
+      "source": "ProgInf helps most on requests that stack requirements a program can check: counts and lengths, formats, keywords, many constraints at once, and rules shown by examples. Counting and length requirements gain 12.1 points at 3B and 10.9 at 8B. Each label in Figure 4a shows how many tasks fall in that group, and filled markers show gains whose 95% confidence interval excludes zero.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0164",
+      "source": "On ManyIFEval at 8B, ProgInf gains 11.5 points on requests with five to six instructions and 10.8 with seven to eight, with a smaller gain of 2.2 points at nine to ten (Figure 4b). These results show that its benefit extends beyond individual constraints to requests where several requirements must be satisfied together. At 8B, FollowBench with two constraints (level 2) gains 11.4 points, and the 238 hard FinanceReasoning questions gain 10.3, while easy and medium questions are level. This is the profile of many enterprise requests: a fixed format, length limits, and many small rules at once.",
+      "spans": [
+        {
+          "start": 21,
+          "end": 28,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0165",
+      "source": "Figure 4. (a) Score gains over the same model answering directly, by requirement type, with 95% confidence intervals. (b) Requests meeting every instruction (requirement) on ManyIFEval at 8B, by number of instructions (200 requests per group). Labels above the bars show point gains.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "strong"
+        },
+        {
+          "start": 10,
+          "end": 13,
+          "kind": "strong"
+        },
+        {
+          "start": 118,
+          "end": 121,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0166",
+      "source": "The contribution of local repair",
+      "spans": []
+    },
+    {
+      "id": "b0167",
+      "source": "We hold the generated programs fixed to isolate the benefit of local repair.[3] At executor temperature 0, programs without repair improve instruction following by 2.0 points at 3B and 1.9 at 8B; repair adds another 2.3 and 1.7. These gains differ from Table 2, which uses temperature 0.7.",
+      "spans": [
+        {
+          "start": 76,
+          "end": 79,
+          "kind": "a",
+          "href": "https://huggingface.co/blog/ibm-research/programmatic-inference#fn3"
+        }
+      ]
+    },
+    {
+      "id": "b0168",
+      "source": "Local repair delivers gains comparable to Best-of-N and rejection sampling with fewer extra generated tokens (Table 3). Re-running or regenerating the whole program helps less. Note that token counts include model-based validation and measure additional generated tokens relative to execution without repair.",
+      "spans": []
+    },
+    {
+      "id": "b0169",
+      "source": "Method",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0170",
+      "source": "IF (7)",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0171",
+      "source": "All 10",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0172",
+      "source": "Extra tokens / task",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 0,
+        "column": 3,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0173",
+      "source": "Local repair (used)",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0174",
+      "source": "+2.3 / +1.7",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0175",
+      "source": "+1.6 / +1.6",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0176",
+      "source": "~188 / ~175",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 1,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0177",
+      "source": "Rejection sampling",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0178",
+      "source": "+2.1 / +2.2",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0179",
+      "source": "+1.4 / +1.8",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0180",
+      "source": "~319 / ~322",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 2,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0181",
+      "source": "Best-of-N",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0182",
+      "source": "+2.7 / +2.1",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0183",
+      "source": "+1.9 / +1.6",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0184",
+      "source": "~495 / ~631",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 3,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0185",
+      "source": "Re-run whole program",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0186",
+      "source": "+0.9 / +0.6",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0187",
+      "source": "+0.6 / +0.6",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0188",
+      "source": "≈121 / ≈114",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 4,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0189",
+      "source": "Regenerate program",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0190",
+      "source": "+0.8 / +0.5",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0191",
+      "source": "+0.4 / +1.1",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0192",
+      "source": "≈460 / ≈380",
+      "spans": [],
+      "table": {
+        "id": "t4",
+        "row": 5,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0193",
+      "source": "Table 3. Five ways to spend extra inference after generating a program. Scores show gains over no repair, in points (3B / 8B). Extra generated tokens per task are all-ten benchmark averages relative to no repair. The repair ablation uses executor temperature 0; sampled alternatives use temperature 0.7 and the mean of three seeds.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0194",
+      "source": "Training the Program Generator",
+      "spans": []
+    },
+    {
+      "id": "b0195",
+      "source": "We train the Program Generator to write Mellea programs that answer requests. Along with the program format, it learns to make five decisions:",
+      "spans": []
+    },
+    {
+      "id": "b0196",
+      "source": "Python or model: which operations to express as Python computation and control flow, and which to delegate to model calls.",
+      "spans": []
+    },
+    {
+      "id": "b0197",
+      "source": "Which requirements to check: how to identify the request’s constraints and express them as checks.",
+      "spans": []
+    },
+    {
+      "id": "b0198",
+      "source": "How to check: when to use a Python validator and when to use a model judge.",
+      "spans": []
+    },
+    {
+      "id": "b0199",
+      "source": "Whether to decompose: when to use one call with checks or several chained steps.",
+      "spans": []
+    },
+    {
+      "id": "b0200",
+      "source": "How to repair: how to attach a retry strategy that uses failure feedback for the associated call.",
+      "spans": []
+    },
+    {
+      "id": "b0201",
+      "source": "We train in two stages, both on a frozen Granite base. First, supervised fine-tuning teaches program construction using approximately 34,000 instruction–program pairs for 3B and 24,000 for 8B. GPT-OSS-120B generates the pairs, and we retain those whose programs execute successfully and pass quality checks. We then train the generator with Group Relative Policy Optimization (GRPO), sampling and executing several programs per instruction. Our reward compares programs in pairs using execution, output-quality, and program-quality signals. A passing program beats a failing one. When pass status is tied, a program wins only if it improves at least one signal without worsening any others.",
+      "spans": [
+        {
+          "start": 341,
+          "end": 382,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2402.03300"
+        }
+      ]
+    },
+    {
+      "id": "b0202",
+      "source": "Figure 5. Left: instruction-following average of the same Granite model answering directly, writing programs untrained (few-shot), and as trained ProgInf. Right: share of generated programs that fail to run, with no training (zero-shot and few-shot) and as trained ProgInf, across all ten benchmarks, in percent (lower is better). Zero-shot untrained programs score even lower, 7.2 at 3B and 5.2 at 8B.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 9,
+          "kind": "strong"
+        },
+        {
+          "start": 146,
+          "end": 153,
+          "kind": "em"
+        },
+        {
+          "start": 265,
+          "end": 272,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0203",
+      "source": "Training makes the programs usable. Untrained models often write programs that fail to run (74% at 3B and 68% at 8B, zero-shot; Figure 5, right) and score far below a direct answer (Figure 5, left).",
+      "spans": []
+    },
+    {
+      "id": "b0204",
+      "source": "We also tested answer-only fine-tuning on the same training instructions, prompting the base model to write programs without program training, and asking it to critique and revise its answers. Across our evaluation tasks, these alternatives did not reproduce ProgInf’s instruction-following gains. An agent that split requests into tasks, checked the combined answer and revised failed tasks performed below direct inference at 3B and approximately level at 8B. See our preprint for the methods and full comparisons.",
+      "spans": [
+        {
+          "start": 259,
+          "end": 266,
+          "kind": "em"
+        },
+        {
+          "start": 470,
+          "end": 478,
+          "kind": "a",
+          "href": "https://arxiv.org/pdf/2612.08326"
+        }
+      ]
+    },
+    {
+      "id": "b0205",
+      "source": "Try it today",
+      "spans": []
+    },
+    {
+      "id": "b0206",
+      "source": "Check out our hosted technology demonstration. Try the Moon-table request above and inspect the generated program, checks, and retry trace. Each run may generate a different program, so its checks and results can vary. We’re excited to see what the community builds with ProgInf. We plan to share the ProgInf adapter, a toolkit for running the endpoint, and integrations with agent harnesses soon.",
+      "spans": [
+        {
+          "start": 14,
+          "end": 45,
+          "kind": "a",
+          "href": "https://huggingface.co/spaces/ibm-granite/programmatic-inference"
+        },
+        {
+          "start": 271,
+          "end": 278,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0207",
+      "source": "Built on released IBM assets",
+      "spans": []
+    },
+    {
+      "id": "b0208",
+      "source": "ProgInf builds on IBM’s open-source Granite models and Mellea library.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 7,
+          "kind": "em"
+        },
+        {
+          "start": 36,
+          "end": 50,
+          "kind": "a",
+          "href": "https://huggingface.co/ibm-granite"
+        },
+        {
+          "start": 55,
+          "end": 69,
+          "kind": "a",
+          "href": "https://github.com/generative-computing/mellea"
+        }
+      ]
+    },
+    {
+      "id": "b0209",
+      "source": "Granite 4.1 models: huggingface.co/ibm-granite",
+      "spans": [
+        {
+          "start": 20,
+          "end": 46,
+          "kind": "a",
+          "href": "https://huggingface.co/ibm-granite"
+        }
+      ]
+    },
+    {
+      "id": "b0210",
+      "source": "Mellea, which runs the programs: github.com/generative-computing/mellea",
+      "spans": [
+        {
+          "start": 33,
+          "end": 71,
+          "kind": "a",
+          "href": "https://github.com/generative-computing/mellea"
+        }
+      ]
+    },
+    {
+      "id": "b0211",
+      "source": "Programmatic Inference preprint (arXiv): arxiv.org/pdf/2612.08326",
+      "spans": [
+        {
+          "start": 41,
+          "end": 65,
+          "kind": "a",
+          "href": "https://arxiv.org/pdf/2612.08326"
+        }
+      ]
+    },
+    {
+      "id": "b0212",
+      "source": "PLAIDEval preprint (arXiv): arxiv.org/pdf/2612.06258",
+      "spans": [
+        {
+          "start": 28,
+          "end": 52,
+          "kind": "a",
+          "href": "https://arxiv.org/pdf/2612.06258"
+        }
+      ]
+    },
+    {
+      "id": "b0213",
+      "source": "Team",
+      "spans": []
+    },
+    {
+      "id": "b0214",
+      "source": "Alphabetical by last name.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 26,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0215",
+      "source": "Sungeun An, Danish Contractor, Chad DeLuca, Kshitij Fadnis, Shanmukha Guttula, Rohan Kulkarni, Sadhana Kumaravel, Hima Patel, Siva Sankalp Patel, Sara Rosenthal, Yi Zhou.",
+      "spans": []
+    },
+    {
+      "id": "b0216",
+      "source": "Acknowledgments",
+      "spans": []
+    },
+    {
+      "id": "b0217",
+      "source": "David Cox, Abraham Daniels, Nathan Fulton, Kristjan Greenewald, Luis Lastras, Jacob LoRocco, Heiko Ludwig, Tulio Coppola Paronetti, Bobby Wu",
+      "spans": []
+    },
+    {
+      "id": "b0218",
+      "source": "References",
+      "spans": []
+    },
+    {
+      "id": "b0219",
+      "source": "[1] Mellea: a library for writing generative programs. IBM Research, open source. Code: github.com/generative-computing/mellea. Documentation: docs.mellea.ai.",
+      "spans": [
+        {
+          "start": 88,
+          "end": 126,
+          "kind": "a",
+          "href": "https://github.com/generative-computing/mellea"
+        },
+        {
+          "start": 143,
+          "end": 157,
+          "kind": "a",
+          "href": "https://docs.mellea.ai/"
+        }
+      ]
+    },
+    {
+      "id": "b0220",
+      "source": "[2] We pair differences over tasks and report 95% bootstrap confidence intervals. The intervals reflect sampling across tasks, not variation across runs. Our main results use executor temperature 0.7. No benchmark appears in training.",
+      "spans": []
+    },
+    {
+      "id": "b0221",
+      "source": "[3] We run the repair ablations at executor temperature 0, so absolute scores and gains differ from the main table. For sampled alternatives we use temperature 0.7 and the mean of three seeds. Token counts are generated tokens per task, not latency.",
+      "spans": []
+    }
+  ],
+  "inlineContentBodyHash": "4ae9bd0b96a098197ce7d5d285152c1dc3ceb755d2e3c66f83a25e15c886c1b2",
+  "codeContent": [
+    {
+      "id": "c0001",
+      "source": "table_reqs = [\n    Requirement(\n        \"The table must have columns 'Reason' and 'Explanation' and exactly three rows, each explanation no more than 20 words.\",\n        validation_fn=simple_validate(validate_table)\n    ),\n    Requirement(\n        \"Each explanation must actually explain why the moon can be visible during the day.\"\n    ),\n]"
+    },
+    {
+      "id": "c0002",
+      "source": "# The user asks for a single deliverable: a table that lists three reasons why the moon can be visible during the day, with each reason in a “Reason” column and a brief explanation in an “Explanation” column. The table must have exactly two columns named “Reason” and “Explanation”, contain three rows (one for each reason), and each explanation must be no longer than twenty words. Because the content of the reasons and explanations is not supplied in the instruction, they must be generated by the LLM at runtime. The only constraints that can be checked deterministically are the column headings, the row count, and the word‑count limit for each explanation; these are enforced with `Requirement` objects that use `simple_validate`. The semantic requirement that the explanations actually explain why the moon can be seen during the day is expressed as a description‑only `Requirement`, letting the LLM judge it. A single `m.instruct` call is sufficient because the whole table is produced in one piece, and the `RepairTemplateStrategy` will automatically retry if any of the hard constraints fail. The final table string is assigned to `result`.\n\nimport re\n\ndef validate_table(out):\n    lines = [l for l in out.strip().splitlines() if l.strip()]\n    if len(lines) < 3:\n        return (False, \"Not enough lines for header, separator, and rows\")\n    header = lines[0]\n    if not re.search(r'\\bReason\\b', header, re.IGNORECASE) or not re.search(r'\\bExplanation\\b', header, re.IGNORECASE):\n        return (False, \"Header must contain 'Reason' and 'Explanation'\")\n    # separator line should contain at least two dashes\n    if not re.search(r'^\\s*\\|?\\s*[-\\s|:]+\\s*\\|?\\s*[-\\s|:]+\\s*\\|?\\s*$', lines[1]):\n        return (False, \"Missing or malformed separator line\")\n    # rows\n    rows = [l for l in lines[2:] if l.strip()]\n    if len(rows) != 3:\n        return (False, f\"Expected 3 rows, found {len(rows)}\")\n    for i, row in enumerate(rows, 1):\n        parts = [p.strip() for p in row.strip().strip('|').split('|')]\n        if len(parts) != 2:\n            return (False, f\"Row {i} does not have exactly 2 columns\")\n        explanation = parts[1]\n        wc = len(explanation.split())\n        if wc > 20:\n            return (False, f\"Explanation in row {i} has {wc} words, exceeds 20\")\n    return (True, \"\")\n\ntable_reqs = [\n    Requirement(\n        \"The table must have columns 'Reason' and 'Explanation' and exactly three rows, each explanation no more than 20 words.\",\n        validation_fn=simple_validate(validate_table)\n    ),\n    Requirement(\n        \"Each explanation must actually explain why the moon can be visible during the day.\"\n    ),\n]\n\ntable = m.instruct(\n    \"List and explain, in a table format with columns \\\"Reason\\\" and \\\"Explanation\\\", three reasons why the moon can be visible during the day. Each explanation should not exceed 20 words in length.\",\n    requirements=table_reqs,\n    strategy=RepairTemplateStrategy(loop_budget=3, requirements=table_reqs),\n    return_sampling_results=False\n).value\n\nresult = table"
+    }
+  ],
+  "mediaLayoutVersion": 1,
+  "mediaLayoutBodyHash": "4ae9bd0b96a098197ce7d5d285152c1dc3ceb755d2e3c66f83a25e15c886c1b2",
+  "mediaLayout": [
+    {
+      "mediaId": "image_fa791b3d89a37ebe",
+      "type": "image",
+      "afterBlockId": "b0004",
+      "order": 0
+    },
+    {
+      "mediaId": "image_968428914765cd7e",
+      "type": "image",
+      "afterBlockId": "b0012",
+      "order": 1
+    },
+    {
+      "mediaId": "image_c53e12405abd538b",
+      "type": "image",
+      "afterBlockId": "b0160",
+      "order": 2
+    },
+    {
+      "mediaId": "image_6dc9461aab773a07",
+      "type": "image",
+      "afterBlockId": "b0164",
+      "order": 3
+    },
+    {
+      "mediaId": "image_3edb5dfb8eabdff2",
+      "type": "image",
+      "afterBlockId": "b0201",
+      "order": 4
+    }
+  ],
+  "mediaLayoutUnplaced": [],
+  "mediaLayoutMatched": 5,
+  "mediaLayoutStatus": "complete",
+  "contentIntegrity": {
+    "sourceImages": 5,
+    "savedImages": 5,
+    "sourceImageOccurrences": 5,
+    "placedImageOccurrences": 5,
+    "sourceVideos": 0,
+    "savedVideos": 0,
+    "bodyTruncated": false,
+    "unsupportedEmbeds": [],
+    "status": "complete"
+  },
+  "mediaLayoutCheckedAt": "2026-12-15T14:05:32.365285Z",
+  "articleKind": "page"
+}
