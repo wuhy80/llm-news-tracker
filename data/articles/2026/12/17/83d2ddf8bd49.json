@@ -1,0 +1,1938 @@
+{
+  "schemaVersion": 3,
+  "id": "83d2ddf8bd49",
+  "title": "SmolSwarm: learning to collaborate through self-distillation",
+  "summary": "来自原始信息源的最新动态，点击标题查看完整内容。",
+  "url": "https://huggingface.co/blog/smolswarm",
+  "source": "Hugging Face",
+  "sourceDomain": "huggingface.co",
+  "publishedAt": "2026-12-17T00:00:00Z",
+  "category": "industry",
+  "tags": [
+    "行业应用"
+  ],
+  "score": 82,
+  "signal": "high",
+  "originalUrl": "https://huggingface.co/blog/smolswarm",
+  "resolvedUrl": "https://huggingface.co/blog/smolswarm",
+  "fetchedAt": "2026-12-17T22:17:10.068209Z",
+  "contentKind": "page",
+  "archiveVersion": 2,
+  "bodyFormatVersion": 3,
+  "body": "We show how a simple training recipe can turn open models into effective teammates, matching the performance of larger swarms with a fraction of the tokens.\n\nIn an agent swarm, multiple agents work towards a common goal in parallel, exploring different approaches and building on each other's findings. While this allows swarms to tackle complex problems faster, the number of tokens consumed can quickly add up. For example, it took 1,000 agents nearly half a trillion tokens to build PyBot, a pure Python chatbot that rivaled SmolLM-360M on everyday conversations. That's a lot of tokens! At this scale, token efficiency becomes a critical question. How much of what we achieve by scaling the number of agents could we achieve by training them to collaborate more effectively?\n\nTo investigate this question, we developed SmolSwarm, a simple, open recipe for training agents to collaborate via a message board. We fine-tuned Qwen3.5-9B on examples of its own successful collaborations, a simple form of self-distillation, and evaluated the resulting model in swarms of up to 16 agents on two math benchmarks.\n\n### Our key findings\n\n- Self-distillation makes smaller swarms more token-efficient. A team of four post-trained agents achieves comparable accuracy to a team of sixteen base-model agents while consuming substantially fewer tokens.\n\n- You can train small and swarm big. Despite training exclusively on teams of four, the benefits of self-distillation persist as we scale to sixteen agents. On the hardest AoPS problems, the gap between the trained and base models grows to 11.2 percentage points.\n\n- Collaboration improves the accuracy–latency trade-off. Four collaborating agents outperform a single agent given the same token budget while achieving more than a 2.4× speedup in derived latency on both benchmarks.\n\n- Better problem-solvers aren't necessarily better teammates. Fine-tuning on individual solutions improves solo accuracy but reduces team performance. Training on collaborative trajectories improves both.\n\nTo make it easy for others to train their own swarms, we're open-sourcing the full recipe behind SmolSwarm, including:\n\n- SmolSwarm-9B, our self-distilled version of Qwen3.5-9B optimised for multi-agent collaboration.\n\n- Training datasets, including curated trajectories from successful swarm collaborations.\n\n- Training and evaluation code, covering the full recipe from data generation and filtering to post-training and evaluation.\n\n- Pi Swarm, a Pi extension for running your own agent swarms directly from the terminal.\n\nAlthough we tested this recipe on mathematics, there's nothing inherently mathematical about it. In principle, it applies to any task where agents can collaborate and their solutions can be verified. So how do you train a swarm of your own?\n\n## From individual to collective reasoning\n\nWhen faced with a difficult problem, there are several ways to spend additional inference compute. We can let a single agent think for longer, sample multiple independent solutions and take a majority vote, or allow multiple agents to work together and share their findings.\n\nThe latter approach is particularly appealing because agents can benefit from each other's discoveries while working in parallel. It also introduces a new challenge: agents need to decide what to communicate, when to communicate it, and how to incorporate information from their teammates.\n\nTo see what this looks like in practice, let's follow a team of four Qwen3.5-9B agents as they tackle a math problem. We run our swarms using Legion, the same open-source framework we developed for PyBot. Each agent receives the same problem, its own sandboxed Python environment and access to a shared message board. There is no hierarchy or predefined division of labour. Agents decide for themselves how to approach the problem, what to share with their teammates and whether to revise their answers based on what they learn.\n\nBut today's open models are predominantly trained as solo agents. How often does this kind of collaboration emerge out of the box? And how do we know whether it's a better use of inference compute than letting a single agent think for longer? Recent work such as Avalon-M1 and s³ has shown that agents can learn to coordinate through reinforcement learning with collective rewards. We were curious how far we could get with a much simpler approach: learning from the model's own successful collaborations.\n\nBefore diving into the training recipe, let's first establish how to measure whether collaboration actually pays off.\n\n## Evaluating collaboration\n\nThe challenge in evaluating a swarm is disentangling the benefits of collaboration from those of simply spending more inference compute. After all, four agents working independently get four chances to solve a problem, even if they never exchange a single message.\n\nFollowing Recursive Collective Intelligence and Avalon-M1, we compare three strategies for spending an inference budget (extended reasoning, independent sampling and collaborative reasoning) along three dimensions: accuracy, token efficiency and latency.\n\nGroup\n\nMetric\n\nBudget\n\nWhat it measures\n\nSingle agent\n\nSolo\n\n1 agent\n\nMean accuracy of one agent working alone\n\nSingle agent\n\nSerial solo\n\nFull team (sequential)\n\nOne agent given the team's combined token budget in one run\n\nk independent agents\n\nVote@k\n\nFull team (parallel)\n\nMajority vote across k non-communicating runs\n\nSwarm (k teammates)\n\nTeam@k\n\nFull team (parallel)\n\nMean accuracy of k agents collaborating on the shared board\n\nOur primary metric is Team@k, the average accuracy of the individual agents in a team of size k. Each agent submits its own final answer, with no majority vote or external selector. This allows us to measure whether agents become better problem-solvers through interaction with their teammates.\n\n### Token efficiency and latency\n\nTwo strategies can consume the same number of tokens but take very different amounts of time to arrive at an answer. For example, four agents generating 10,000 tokens each in parallel could, in principle, finish four times faster than a single agent generating 40,000 tokens sequentially.\n\nAs the example above illustrates, the speedup from parallelism depends on how much of the work can be performed independently. An agent that needs to wait for a teammate's result introduces a sequential dependency, reducing the potential speedup. We therefore track two complementary measures of inference efficiency:\n\nTotal output tokens. We sum the tokens generated by all agents over the course of a task, including those used for communication. For our token-matched baselines, we allocate the same aggregate output token budget to a single agent or multiple independent agents.\n\nDerived latency. Following Avalon-M1, we replay each swarm's execution at fixed inference speeds of 15,000 prefill and 50 decode tokens per second, retaining the measured execution time of tool calls. Each agent has its own clock, which advances independently until it receives a message from a teammate. The swarm's latency is given by the longest chain of dependent work across all agents.\n\nThis allows us to compare inference strategies independently of fluctuations in serving load and request queuing.\n\n### Collaboration dynamics\n\nAccuracy alone tells us little about how agents work together. A swarm might arrive at the correct answer because its members build on each other's discoveries, or because they independently solve the same problem in silence.\n\nTo better understand how collaboration emerges and evolves during training, we track several behaviours on the shared message board:\n\n- Messages per team. How frequently do agents communicate?\n\n- Silent agents. What fraction of agents never post a message?\n\n- Silent teams. What fraction of teams complete a task without a single agent posting a message?\n\n- Reply rate. How often do agents respond when a teammate mentions them?\n\n- Coordination share. What fraction of all tool calls are devoted to communicating with teammates?\n\nThese metrics give us a way to study how prompting and training change the behaviour of a swarm, even when its overall accuracy remains similar.\n\n### Benchmarks\n\nWe focus on competition mathematics, where problems are challenging, answers are readily verifiable, and the cost of generating training trajectories is relatively low. We evaluate on two benchmarks:\n\n- AoPS Bench. 400 held-out competition math problems from the Art of Problem Solving subset of Nemotron-SFT-Math-v4.\n\n- SmallMath. 600 problems from MathArena spanning six difficulty levels, which we use to measure generalisation beyond the training distribution.\n\n## Prompting smol models to collaborate\n\nOur first attempt at building a swarm was rather anticlimactic. We gave four copies of Qwen3.5-9B a shared message board, asked them to solve a problem together, and waited. In over half of the runs, no agent posted a single message.\n\nMuch like the early days of language models before instruction tuning, we suspected that careful prompting could go a long way towards eliciting the behaviours we wanted. So before embarking on training, we set out to answer a simpler question: how far can we get with prompting alone?\n\n### From solo agents to study groups\n\nWe started by framing the swarm as a study group, encouraging agents to share intermediate results, cross-check each other's work and resolve disagreements before submitting their answers.\n\nThis simple change substantially increased communication and pushed team accuracy well ahead of independent majority voting. However, roughly half of the agents still remained silent, while others were all too willing to agree with their teammates without independently verifying their claims.\n\n### Encouraging independent verification\n\nTo address these failure modes, we refined two components of the agent's instructions: the shared team prompt (team.md) and the wake-up prompt (loop.prompt) that agents receive when they pause before finishing a task.\n\nWe focused on three behaviours:\n\n- Share early. Communicate an initial approach before diving into lengthy calculations.\n\n- Verify independently. Check a teammate's claim using a different method before agreeing.\n\n- Avoid blind agreement. Stick with your own answer unless a teammate identifies a concrete error.\n\nThe evolution of our team prompts is shown below.\n\nOver the course of these two iterations, the proportion of silent agents fell from 84% to 37%, while the fraction of mentions receiving a reply tripled. Team@4 accuracy on AoPS Bench improved by 12.6 percentage points, surpassing both independent majority voting and token-matched serial reasoning.\n\nWe use this final prompt for all subsequent swarm experiments, including those with the base model.\n\n### From prompting to training\n\nPrompt engineering gave us something particularly useful: a way to generate examples of successful collaboration using the very model we wanted to improve. Could we distil these behaviours back into the model itself?\n\n## Learning from successful collaborations\n\nWith a prompt that reliably elicits collaboration, we now have all the ingredients for a simple self-distillation recipe. We run the model in teams, collect the resulting trajectories, and fine-tune it on examples of successful collaboration.\n\nThe tricky part is deciding which trajectories to keep. After all, an agent can arrive at the correct answer without ever interacting with its teammates, or simply copy a correct answer from the message board. Neither behaviour is particularly useful for teaching a model to collaborate.\n\n### Generating swarm trajectories\n\nWe start with competition math problems from the Art of Problem Solving (AoPS) subset of NVIDIA's Nemotron-SFT-Math-v4 dataset. After removing duplicates, problems with missing figures or ambiguous wording, and setting aside our evaluation set, we're left with 4,703 training problems.\n\nFor each problem, we launch a swarm of four Qwen3.5-9B agents using the prompts developed in the previous section. Each swarm produces up to four training trajectories, one from the perspective of each agent, giving us a total of 18,098 trajectories.\n\n### What makes a good teammate?\n\nWe filter these trajectories along three axes:\n\n- Correctness. Both the individual agent and its team must arrive at the correct answer.\n\n- Trajectory quality. We discard trajectories containing broken tool calls, repetitive loops, empty agreements or unverified changes of answer, as well as those exceeding the model's context window.\n\n- Collaboration. The agent must share its answer on the message board, and the swarm must exhibit at least one interaction between teammates, such as a direct reply, a mention or an answer revision after reading the board.\n\nInterestingly, requiring agents to share their answers alone eliminates roughly a third of the correct trajectories. Even with our improved prompts, many agents still prefer to solve problems in silence.\n\nThis leaves us with FineSwarms-Math, a dataset of 4,119 trajectories covering 1,953 unique problems and 102.4 million tokens.\n\n### Self-distillation\n\nWe then fine-tune Qwen3.5-9B on these trajectories using TRL. Each training example captures the interaction from a single agent's perspective. We compute the loss only on that agent's own responses, masking out tool outputs and messages from its teammates.\n\nThis distinction is important. We want the model to learn how to respond to information shared by its teammates, while treating their contributions as part of its environment. The main hyperparameters are shown below:\n\nTraining parameter\n\nValue\n\nBase model\n\nQwen3.5-9B\n\nTraining method\n\nFull-parameter SFT\n\nTraining trajectories\n\n4,119\n\nTotal tokens\n\n102.4M\n\nTokens contributing to the loss\n\n52.6M\n\nLearning rate\n\n1 × 10⁻⁵\n\nLearning rate schedule\n\nCosine\n\nEffective batch size\n\n32\n\nEpochs\n\n3\n\nContext length\n\n131,072\n\nHardware\n\n1 × NVIDIA B300\n\nTraining time\n\n~13 hours\n\n## Results\n\nHow much of a difference does training on 4,119 self-generated trajectories make? We evaluated SmolSwarm-9B and its base model, Qwen3.5-9B, across two competition math benchmarks, varying both the number of agents and how they spend their inference budget.\n\n### Self-distillation makes swarms more efficient\n\nLet's return to the question we posed at the beginning of this article. How much of what we achieve by scaling the number of agents can we achieve by training them to collaborate more effectively?\n\nOn AoPS Bench, four SmolSwarm-9B agents achieve 76.0% accuracy using an average of 75,600 output tokens per problem, outperforming sixteen base-model agents (74.6%) that consume approximately 360,000 output tokens, a 4.8× reduction in output tokens (see the opening figure).\n\nThe benefits of self-distillation also extend beyond the training distribution. Despite training exclusively on AoPS problems, SmolSwarm-9B improves Team@4 accuracy on SmallMath from 80.5% to 85.2%, with virtually no change in derived latency.\n\n### Train small, swarm big\n\nAll of our training trajectories were generated with teams of four agents. What happens when we increase the size of the swarm at inference time?\n\nEncouragingly, the benefits of self-distillation persist as we scale to teams of eight and sixteen agents. On AoPS Bench, SmolSwarm-9B continues to improve with team size, reaching over 82% accuracy with sixteen agents.\n\nBut these aggregate scores hide an interesting pattern. To see where the gains are coming from, we break down performance by problem difficulty.\n\nOn easy problems, both models quickly approach perfect accuracy. On hard problems, however, the gap between them widens as we add more agents. With four agents, SmolSwarm-9B outperforms the base model by 7.8 percentage points. With sixteen agents, this gap grows to 11.2 percentage points.\n\nWe observe a similar pattern on SmallMath, despite training exclusively on AoPS problems. While both models achieve near-perfect accuracy on the three easiest levels, self-distillation improves the accuracy of eight-agent swarms by 7–13 percentage points on the three hardest levels.\n\nTaken together, these results suggest that training agents to collaborate can improve the returns to inference-time scaling, particularly on challenging problems.\n\n### When does collaboration pay off?\n\nSo far, we've compared swarms of different sizes. But given the same token budget, would we be better off letting a single agent think for longer or sampling several independent solutions?\n\nAcross both benchmarks, communicating teams consistently outperform majority voting over four independent attempts. They also outperform a single agent given the entire team's token budget, while taking less than half the time to arrive at an answer.\n\nOn AoPS Bench, four collaborating SmolSwarm-9B agents achieve 76% accuracy compared with 65% for token-matched serial reasoning. On SmallMath, the corresponding figures are 85.2% and 80.3%.\n\nIn other words, collaboration allows us to improve accuracy and reduce latency simultaneously.\n\n### Better problem-solvers aren't necessarily better teammates\n\nThere's a possible alternative explanation for these results. By fine-tuning on thousands of successful math trajectories, we may simply have trained a better math model. Would we see similar improvements in swarm performance if we trained on solutions generated by individual agents?\n\nTo find out, we trained a second model, Solo-SFT, using the same training recipe and pool of problems as SmolSwarm-9B. This time, we generated four independent solutions per problem and applied the same correctness and quality filters.\n\nThe resulting dataset contained 8,059 trajectories and 66 million supervised tokens, giving Solo-SFT roughly 25% more training tokens than SmolSwarm-9B.\n\nThe results were surprising. While Solo-SFT improved individual accuracy from 50.5% to 54.2%, its performance in a team of four fell from 69.8% to 60.6%.\n\nLooking at the message board gives us a clue as to why. Nearly 80% of Solo-SFT agents never posted a message, and over half of all teams completed their task without exchanging a single message.\n\n—\n\nQwen3.5-9B\n\nSolo-SFT\n\nSmolSwarm-9B\n\nSolo accuracy\n\n50.5%\n\n54.2%\n\n58.0%\n\nTeam@4 accuracy\n\n69.8%\n\n60.6%\n\n76.0%\n\nSilent agents ↓\n\n37.2%\n\n79.1%\n\n14.8%\n\nSilent teams ↓\n\n11.0%\n\n57.6%\n\n5.3%\n\nMessages per team\n\n6.2\n\n1.6\n\n8.8\n\nFine-tuning on individual solutions appears to reinforce the tendency of agents to work in isolation. Training on collaborative trajectories, on the other hand, improves both individual and collective performance.\n\n## What's next?\n\nSo far, we've taught agents to collaborate by showing them examples of successful teamwork. How much further can we push things by rewarding them directly for the performance of their team?\n\nWe've started exploring this question using reinforcement learning (RL). Following s³, we initialise our policy with SmolSwarm-9B and train teams of four agents using GRPO, with each agent receiving the same reward based on the team's average accuracy. This gives agents an incentive to help their teammates succeed, even when they've already solved the problem themselves.\n\nAfter an initial increase in average reward in the first 20 steps, the training curve is rather flat and progress has stalled. However, when we evaluate an early checkpoint on our downstream benchmarks, a more interesting picture emerges.\n\nWe see improvements in team accuracy on both benchmarks, alongside fewer silent agents and greater participation on the message board.\n\nThese are preliminary results, and we're still exploring how to scale multi-agent RL effectively. Stay tuned!",
+  "images": [],
+  "videos": [],
+  "mediaFormatVersion": 2,
+  "hfContentVersion": 1,
+  "inlineContent": [
+    {
+      "id": "b0001",
+      "source": "We show how a simple training recipe can turn open models into effective teammates, matching the performance of larger swarms with a fraction of the tokens.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 156,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0002",
+      "source": "In an agent swarm, multiple agents work towards a common goal in parallel, exploring different approaches and building on each other's findings. While this allows swarms to tackle complex problems faster, the number of tokens consumed can quickly add up. For example, it took 1,000 agents nearly half a trillion tokens to build PyBot, a pure Python chatbot that rivaled SmolLM-360M on everyday conversations. That's a lot of tokens! At this scale, token efficiency becomes a critical question. How much of what we achieve by scaling the number of agents could we achieve by training them to collaborate more effectively?",
+      "spans": [
+        {
+          "start": 328,
+          "end": 333,
+          "kind": "a",
+          "href": "https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms"
+        },
+        {
+          "start": 494,
+          "end": 620,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0003",
+      "source": "To investigate this question, we developed SmolSwarm, a simple, open recipe for training agents to collaborate via a message board. We fine-tuned Qwen3.5-9B on examples of its own successful collaborations, a simple form of self-distillation, and evaluated the resulting model in swarms of up to 16 agents on two math benchmarks.",
+      "spans": [
+        {
+          "start": 43,
+          "end": 52,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0004",
+      "source": "Our key findings",
+      "spans": []
+    },
+    {
+      "id": "b0005",
+      "source": "Self-distillation makes smaller swarms more token-efficient. A team of four post-trained agents achieves comparable accuracy to a team of sixteen base-model agents while consuming substantially fewer tokens.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 60,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0006",
+      "source": "You can train small and swarm big. Despite training exclusively on teams of four, the benefits of self-distillation persist as we scale to sixteen agents. On the hardest AoPS problems, the gap between the trained and base models grows to 11.2 percentage points.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 34,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0007",
+      "source": "Collaboration improves the accuracy–latency trade-off. Four collaborating agents outperform a single agent given the same token budget while achieving more than a 2.4× speedup in derived latency on both benchmarks.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 54,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0008",
+      "source": "Better problem-solvers aren't necessarily better teammates. Fine-tuning on individual solutions improves solo accuracy but reduces team performance. Training on collaborative trajectories improves both.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 59,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0009",
+      "source": "To make it easy for others to train their own swarms, we're open-sourcing the full recipe behind SmolSwarm, including:",
+      "spans": []
+    },
+    {
+      "id": "b0010",
+      "source": "SmolSwarm-9B, our self-distilled version of Qwen3.5-9B optimised for multi-agent collaboration.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 12,
+          "kind": "strong"
+        },
+        {
+          "start": 0,
+          "end": 12,
+          "kind": "a",
+          "href": "https://huggingface.co/HuggingFaceSwarms/SmolSwarm-9B"
+        }
+      ]
+    },
+    {
+      "id": "b0011",
+      "source": "Training datasets, including curated trajectories from successful swarm collaborations.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 17,
+          "kind": "strong"
+        },
+        {
+          "start": 0,
+          "end": 17,
+          "kind": "a",
+          "href": "https://huggingface.co/collections/HuggingFaceSwarms/smolswarm"
+        }
+      ]
+    },
+    {
+      "id": "b0012",
+      "source": "Training and evaluation code, covering the full recipe from data generation and filtering to post-training and evaluation.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 28,
+          "kind": "strong"
+        },
+        {
+          "start": 0,
+          "end": 28,
+          "kind": "a",
+          "href": "https://github.com/huggingface/smol-swarm"
+        }
+      ]
+    },
+    {
+      "id": "b0013",
+      "source": "Pi Swarm, a Pi extension for running your own agent swarms directly from the terminal.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "strong"
+        },
+        {
+          "start": 0,
+          "end": 8,
+          "kind": "a",
+          "href": "https://github.com/huggingface/pi-swarm"
+        }
+      ]
+    },
+    {
+      "id": "b0014",
+      "source": "Although we tested this recipe on mathematics, there's nothing inherently mathematical about it. In principle, it applies to any task where agents can collaborate and their solutions can be verified. So how do you train a swarm of your own?",
+      "spans": [
+        {
+          "start": 200,
+          "end": 240,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0015",
+      "source": "From individual to collective reasoning",
+      "spans": []
+    },
+    {
+      "id": "b0016",
+      "source": "When faced with a difficult problem, there are several ways to spend additional inference compute. We can let a single agent think for longer, sample multiple independent solutions and take a majority vote, or allow multiple agents to work together and share their findings.",
+      "spans": []
+    },
+    {
+      "id": "b0017",
+      "source": "The latter approach is particularly appealing because agents can benefit from each other's discoveries while working in parallel. It also introduces a new challenge: agents need to decide what to communicate, when to communicate it, and how to incorporate information from their teammates.",
+      "spans": []
+    },
+    {
+      "id": "b0018",
+      "source": "To see what this looks like in practice, let's follow a team of four Qwen3.5-9B agents as they tackle a math problem. We run our swarms using Legion, the same open-source framework we developed for PyBot. Each agent receives the same problem, its own sandboxed Python environment and access to a shared message board. There is no hierarchy or predefined division of labour. Agents decide for themselves how to approach the problem, what to share with their teammates and whether to revise their answers based on what they learn.",
+      "spans": [
+        {
+          "start": 142,
+          "end": 148,
+          "kind": "a",
+          "href": "https://github.com/huggingface/legion"
+        },
+        {
+          "start": 318,
+          "end": 373,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0019",
+      "source": "But today's open models are predominantly trained as solo agents. How often does this kind of collaboration emerge out of the box? And how do we know whether it's a better use of inference compute than letting a single agent think for longer? Recent work such as Avalon-M1 and s³ has shown that agents can learn to coordinate through reinforcement learning with collective rewards. We were curious how far we could get with a much simpler approach: learning from the model's own successful collaborations.",
+      "spans": [
+        {
+          "start": 263,
+          "end": 272,
+          "kind": "a",
+          "href": "https://www.gr.inc/releases/avalon-m1"
+        },
+        {
+          "start": 277,
+          "end": 279,
+          "kind": "a",
+          "href": "https://scalingswarms.com/"
+        },
+        {
+          "start": 449,
+          "end": 505,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0020",
+      "source": "Before diving into the training recipe, let's first establish how to measure whether collaboration actually pays off.",
+      "spans": []
+    },
+    {
+      "id": "b0021",
+      "source": "Evaluating collaboration",
+      "spans": []
+    },
+    {
+      "id": "b0022",
+      "source": "The challenge in evaluating a swarm is disentangling the benefits of collaboration from those of simply spending more inference compute. After all, four agents working independently get four chances to solve a problem, even if they never exchange a single message.",
+      "spans": []
+    },
+    {
+      "id": "b0023",
+      "source": "Following Recursive Collective Intelligence and Avalon-M1, we compare three strategies for spending an inference budget (extended reasoning, independent sampling and collaborative reasoning) along three dimensions: accuracy, token efficiency and latency.",
+      "spans": [
+        {
+          "start": 10,
+          "end": 43,
+          "kind": "a",
+          "href": "https://arxiv.org/abs/2611.32606"
+        },
+        {
+          "start": 48,
+          "end": 57,
+          "kind": "a",
+          "href": "https://www.gr.inc/releases/avalon-m1"
+        }
+      ]
+    },
+    {
+      "id": "b0024",
+      "source": "Group",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0025",
+      "source": "Metric",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0026",
+      "source": "Budget",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0027",
+      "source": "What it measures",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 0,
+        "column": 3,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0028",
+      "source": "Single agent",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0029",
+      "source": "Solo",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0030",
+      "source": "1 agent",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0031",
+      "source": "Mean accuracy of one agent working alone",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 1,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0032",
+      "source": "Single agent",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0033",
+      "source": "Serial solo",
+      "spans": [
+        {
+          "start": 0,
+          "end": 11,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0034",
+      "source": "Full team (sequential)",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0035",
+      "source": "One agent given the team's combined token budget in one run",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 2,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0036",
+      "source": "k independent agents",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0037",
+      "source": "Vote@k",
+      "spans": [
+        {
+          "start": 0,
+          "end": 6,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0038",
+      "source": "Full team (parallel)",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0039",
+      "source": "Majority vote across k non-communicating runs",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 3,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0040",
+      "source": "Swarm (k teammates)",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0041",
+      "source": "Team@k",
+      "spans": [
+        {
+          "start": 0,
+          "end": 6,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t1",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0042",
+      "source": "Full team (parallel)",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0043",
+      "source": "Mean accuracy of k agents collaborating on the shared board",
+      "spans": [],
+      "table": {
+        "id": "t1",
+        "row": 4,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0044",
+      "source": "Our primary metric is Team@k, the average accuracy of the individual agents in a team of size k. Each agent submits its own final answer, with no majority vote or external selector. This allows us to measure whether agents become better problem-solvers through interaction with their teammates.",
+      "spans": [
+        {
+          "start": 22,
+          "end": 28,
+          "kind": "strong"
+        },
+        {
+          "start": 94,
+          "end": 95,
+          "kind": "em"
+        }
+      ]
+    },
+    {
+      "id": "b0045",
+      "source": "Token efficiency and latency",
+      "spans": []
+    },
+    {
+      "id": "b0046",
+      "source": "Two strategies can consume the same number of tokens but take very different amounts of time to arrive at an answer. For example, four agents generating 10,000 tokens each in parallel could, in principle, finish four times faster than a single agent generating 40,000 tokens sequentially.",
+      "spans": []
+    },
+    {
+      "id": "b0047",
+      "source": "As the example above illustrates, the speedup from parallelism depends on how much of the work can be performed independently. An agent that needs to wait for a teammate's result introduces a sequential dependency, reducing the potential speedup. We therefore track two complementary measures of inference efficiency:",
+      "spans": []
+    },
+    {
+      "id": "b0048",
+      "source": "Total output tokens. We sum the tokens generated by all agents over the course of a task, including those used for communication. For our token-matched baselines, we allocate the same aggregate output token budget to a single agent or multiple independent agents.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 20,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0049",
+      "source": "Derived latency. Following Avalon-M1, we replay each swarm's execution at fixed inference speeds of 15,000 prefill and 50 decode tokens per second, retaining the measured execution time of tool calls. Each agent has its own clock, which advances independently until it receives a message from a teammate. The swarm's latency is given by the longest chain of dependent work across all agents.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 16,
+          "kind": "strong"
+        },
+        {
+          "start": 27,
+          "end": 36,
+          "kind": "a",
+          "href": "https://arxiv.org/html/2611.32539v1#A3.SS2"
+        }
+      ]
+    },
+    {
+      "id": "b0050",
+      "source": "This allows us to compare inference strategies independently of fluctuations in serving load and request queuing.",
+      "spans": []
+    },
+    {
+      "id": "b0051",
+      "source": "Collaboration dynamics",
+      "spans": []
+    },
+    {
+      "id": "b0052",
+      "source": "Accuracy alone tells us little about how agents work together. A swarm might arrive at the correct answer because its members build on each other's discoveries, or because they independently solve the same problem in silence.",
+      "spans": []
+    },
+    {
+      "id": "b0053",
+      "source": "To better understand how collaboration emerges and evolves during training, we track several behaviours on the shared message board:",
+      "spans": []
+    },
+    {
+      "id": "b0054",
+      "source": "Messages per team. How frequently do agents communicate?",
+      "spans": [
+        {
+          "start": 0,
+          "end": 18,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0055",
+      "source": "Silent agents. What fraction of agents never post a message?",
+      "spans": [
+        {
+          "start": 0,
+          "end": 14,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0056",
+      "source": "Silent teams. What fraction of teams complete a task without a single agent posting a message?",
+      "spans": [
+        {
+          "start": 0,
+          "end": 13,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0057",
+      "source": "Reply rate. How often do agents respond when a teammate mentions them?",
+      "spans": [
+        {
+          "start": 0,
+          "end": 11,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0058",
+      "source": "Coordination share. What fraction of all tool calls are devoted to communicating with teammates?",
+      "spans": [
+        {
+          "start": 0,
+          "end": 19,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0059",
+      "source": "These metrics give us a way to study how prompting and training change the behaviour of a swarm, even when its overall accuracy remains similar.",
+      "spans": []
+    },
+    {
+      "id": "b0060",
+      "source": "Benchmarks",
+      "spans": []
+    },
+    {
+      "id": "b0061",
+      "source": "We focus on competition mathematics, where problems are challenging, answers are readily verifiable, and the cost of generating training trajectories is relatively low. We evaluate on two benchmarks:",
+      "spans": []
+    },
+    {
+      "id": "b0062",
+      "source": "AoPS Bench. 400 held-out competition math problems from the Art of Problem Solving subset of Nemotron-SFT-Math-v4.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 11,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0063",
+      "source": "SmallMath. 600 problems from MathArena spanning six difficulty levels, which we use to measure generalisation beyond the training distribution.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 10,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0064",
+      "source": "Prompting smol models to collaborate",
+      "spans": []
+    },
+    {
+      "id": "b0065",
+      "source": "Our first attempt at building a swarm was rather anticlimactic. We gave four copies of Qwen3.5-9B a shared message board, asked them to solve a problem together, and waited. In over half of the runs, no agent posted a single message.",
+      "spans": []
+    },
+    {
+      "id": "b0066",
+      "source": "Much like the early days of language models before instruction tuning, we suspected that careful prompting could go a long way towards eliciting the behaviours we wanted. So before embarking on training, we set out to answer a simpler question: how far can we get with prompting alone?",
+      "spans": [
+        {
+          "start": 245,
+          "end": 285,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0067",
+      "source": "From solo agents to study groups",
+      "spans": []
+    },
+    {
+      "id": "b0068",
+      "source": "We started by framing the swarm as a study group, encouraging agents to share intermediate results, cross-check each other's work and resolve disagreements before submitting their answers.",
+      "spans": []
+    },
+    {
+      "id": "b0069",
+      "source": "This simple change substantially increased communication and pushed team accuracy well ahead of independent majority voting. However, roughly half of the agents still remained silent, while others were all too willing to agree with their teammates without independently verifying their claims.",
+      "spans": []
+    },
+    {
+      "id": "b0070",
+      "source": "Encouraging independent verification",
+      "spans": []
+    },
+    {
+      "id": "b0071",
+      "source": "To address these failure modes, we refined two components of the agent's instructions: the shared team prompt (team.md) and the wake-up prompt (loop.prompt) that agents receive when they pause before finishing a task.",
+      "spans": [
+        {
+          "start": 111,
+          "end": 118,
+          "kind": "code"
+        },
+        {
+          "start": 144,
+          "end": 155,
+          "kind": "code"
+        }
+      ]
+    },
+    {
+      "id": "b0072",
+      "source": "We focused on three behaviours:",
+      "spans": []
+    },
+    {
+      "id": "b0073",
+      "source": "Share early. Communicate an initial approach before diving into lengthy calculations.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 12,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0074",
+      "source": "Verify independently. Check a teammate's claim using a different method before agreeing.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 21,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0075",
+      "source": "Avoid blind agreement. Stick with your own answer unless a teammate identifies a concrete error.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 22,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0076",
+      "source": "The evolution of our team prompts is shown below.",
+      "spans": []
+    },
+    {
+      "id": "b0077",
+      "source": "Over the course of these two iterations, the proportion of silent agents fell from 84% to 37%, while the fraction of mentions receiving a reply tripled. Team@4 accuracy on AoPS Bench improved by 12.6 percentage points, surpassing both independent majority voting and token-matched serial reasoning.",
+      "spans": []
+    },
+    {
+      "id": "b0078",
+      "source": "We use this final prompt for all subsequent swarm experiments, including those with the base model.",
+      "spans": []
+    },
+    {
+      "id": "b0079",
+      "source": "From prompting to training",
+      "spans": []
+    },
+    {
+      "id": "b0080",
+      "source": "Prompt engineering gave us something particularly useful: a way to generate examples of successful collaboration using the very model we wanted to improve. Could we distil these behaviours back into the model itself?",
+      "spans": [
+        {
+          "start": 156,
+          "end": 216,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0081",
+      "source": "Learning from successful collaborations",
+      "spans": []
+    },
+    {
+      "id": "b0082",
+      "source": "With a prompt that reliably elicits collaboration, we now have all the ingredients for a simple self-distillation recipe. We run the model in teams, collect the resulting trajectories, and fine-tune it on examples of successful collaboration.",
+      "spans": []
+    },
+    {
+      "id": "b0083",
+      "source": "The tricky part is deciding which trajectories to keep. After all, an agent can arrive at the correct answer without ever interacting with its teammates, or simply copy a correct answer from the message board. Neither behaviour is particularly useful for teaching a model to collaborate.",
+      "spans": []
+    },
+    {
+      "id": "b0084",
+      "source": "Generating swarm trajectories",
+      "spans": []
+    },
+    {
+      "id": "b0085",
+      "source": "We start with competition math problems from the Art of Problem Solving (AoPS) subset of NVIDIA's Nemotron-SFT-Math-v4 dataset. After removing duplicates, problems with missing figures or ambiguous wording, and setting aside our evaluation set, we're left with 4,703 training problems.",
+      "spans": []
+    },
+    {
+      "id": "b0086",
+      "source": "For each problem, we launch a swarm of four Qwen3.5-9B agents using the prompts developed in the previous section. Each swarm produces up to four training trajectories, one from the perspective of each agent, giving us a total of 18,098 trajectories.",
+      "spans": []
+    },
+    {
+      "id": "b0087",
+      "source": "What makes a good teammate?",
+      "spans": []
+    },
+    {
+      "id": "b0088",
+      "source": "We filter these trajectories along three axes:",
+      "spans": []
+    },
+    {
+      "id": "b0089",
+      "source": "Correctness. Both the individual agent and its team must arrive at the correct answer.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 12,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0090",
+      "source": "Trajectory quality. We discard trajectories containing broken tool calls, repetitive loops, empty agreements or unverified changes of answer, as well as those exceeding the model's context window.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 19,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0091",
+      "source": "Collaboration. The agent must share its answer on the message board, and the swarm must exhibit at least one interaction between teammates, such as a direct reply, a mention or an answer revision after reading the board.",
+      "spans": [
+        {
+          "start": 0,
+          "end": 14,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0092",
+      "source": "Interestingly, requiring agents to share their answers alone eliminates roughly a third of the correct trajectories. Even with our improved prompts, many agents still prefer to solve problems in silence.",
+      "spans": []
+    },
+    {
+      "id": "b0093",
+      "source": "This leaves us with FineSwarms-Math, a dataset of 4,119 trajectories covering 1,953 unique problems and 102.4 million tokens.",
+      "spans": [
+        {
+          "start": 20,
+          "end": 35,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0094",
+      "source": "Self-distillation",
+      "spans": []
+    },
+    {
+      "id": "b0095",
+      "source": "We then fine-tune Qwen3.5-9B on these trajectories using TRL. Each training example captures the interaction from a single agent's perspective. We compute the loss only on that agent's own responses, masking out tool outputs and messages from its teammates.",
+      "spans": [
+        {
+          "start": 57,
+          "end": 60,
+          "kind": "a",
+          "href": "https://github.com/huggingface/trl"
+        }
+      ]
+    },
+    {
+      "id": "b0096",
+      "source": "This distinction is important. We want the model to learn how to respond to information shared by its teammates, while treating their contributions as part of its environment. The main hyperparameters are shown below:",
+      "spans": []
+    },
+    {
+      "id": "b0097",
+      "source": "Training parameter",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0098",
+      "source": "Value",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0099",
+      "source": "Base model",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0100",
+      "source": "Qwen3.5-9B",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0101",
+      "source": "Training method",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0102",
+      "source": "Full-parameter SFT",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0103",
+      "source": "Training trajectories",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0104",
+      "source": "4,119",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0105",
+      "source": "Total tokens",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0106",
+      "source": "102.4M",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0107",
+      "source": "Tokens contributing to the loss",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0108",
+      "source": "52.6M",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0109",
+      "source": "Learning rate",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0110",
+      "source": "1 × 10⁻⁵",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 6,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0111",
+      "source": "Learning rate schedule",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0112",
+      "source": "Cosine",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 7,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0113",
+      "source": "Effective batch size",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0114",
+      "source": "32",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 8,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0115",
+      "source": "Epochs",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0116",
+      "source": "3",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 9,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0117",
+      "source": "Context length",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 10,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0118",
+      "source": "131,072",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 10,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0119",
+      "source": "Hardware",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 11,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0120",
+      "source": "1 × NVIDIA B300",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 11,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0121",
+      "source": "Training time",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 12,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0122",
+      "source": "~13 hours",
+      "spans": [],
+      "table": {
+        "id": "t2",
+        "row": 12,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0123",
+      "source": "Results",
+      "spans": []
+    },
+    {
+      "id": "b0124",
+      "source": "How much of a difference does training on 4,119 self-generated trajectories make? We evaluated SmolSwarm-9B and its base model, Qwen3.5-9B, across two competition math benchmarks, varying both the number of agents and how they spend their inference budget.",
+      "spans": []
+    },
+    {
+      "id": "b0125",
+      "source": "Self-distillation makes swarms more efficient",
+      "spans": []
+    },
+    {
+      "id": "b0126",
+      "source": "Let's return to the question we posed at the beginning of this article. How much of what we achieve by scaling the number of agents can we achieve by training them to collaborate more effectively?",
+      "spans": []
+    },
+    {
+      "id": "b0127",
+      "source": "On AoPS Bench, four SmolSwarm-9B agents achieve 76.0% accuracy using an average of 75,600 output tokens per problem, outperforming sixteen base-model agents (74.6%) that consume approximately 360,000 output tokens, a 4.8× reduction in output tokens (see the opening figure).",
+      "spans": []
+    },
+    {
+      "id": "b0128",
+      "source": "The benefits of self-distillation also extend beyond the training distribution. Despite training exclusively on AoPS problems, SmolSwarm-9B improves Team@4 accuracy on SmallMath from 80.5% to 85.2%, with virtually no change in derived latency.",
+      "spans": []
+    },
+    {
+      "id": "b0129",
+      "source": "Train small, swarm big",
+      "spans": []
+    },
+    {
+      "id": "b0130",
+      "source": "All of our training trajectories were generated with teams of four agents. What happens when we increase the size of the swarm at inference time?",
+      "spans": []
+    },
+    {
+      "id": "b0131",
+      "source": "Encouragingly, the benefits of self-distillation persist as we scale to teams of eight and sixteen agents. On AoPS Bench, SmolSwarm-9B continues to improve with team size, reaching over 82% accuracy with sixteen agents.",
+      "spans": []
+    },
+    {
+      "id": "b0132",
+      "source": "But these aggregate scores hide an interesting pattern. To see where the gains are coming from, we break down performance by problem difficulty.",
+      "spans": []
+    },
+    {
+      "id": "b0133",
+      "source": "On easy problems, both models quickly approach perfect accuracy. On hard problems, however, the gap between them widens as we add more agents. With four agents, SmolSwarm-9B outperforms the base model by 7.8 percentage points. With sixteen agents, this gap grows to 11.2 percentage points.",
+      "spans": [
+        {
+          "start": 266,
+          "end": 288,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0134",
+      "source": "We observe a similar pattern on SmallMath, despite training exclusively on AoPS problems. While both models achieve near-perfect accuracy on the three easiest levels, self-distillation improves the accuracy of eight-agent swarms by 7–13 percentage points on the three hardest levels.",
+      "spans": []
+    },
+    {
+      "id": "b0135",
+      "source": "Taken together, these results suggest that training agents to collaborate can improve the returns to inference-time scaling, particularly on challenging problems.",
+      "spans": [
+        {
+          "start": 43,
+          "end": 123,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0136",
+      "source": "When does collaboration pay off?",
+      "spans": []
+    },
+    {
+      "id": "b0137",
+      "source": "So far, we've compared swarms of different sizes. But given the same token budget, would we be better off letting a single agent think for longer or sampling several independent solutions?",
+      "spans": []
+    },
+    {
+      "id": "b0138",
+      "source": "Across both benchmarks, communicating teams consistently outperform majority voting over four independent attempts. They also outperform a single agent given the entire team's token budget, while taking less than half the time to arrive at an answer.",
+      "spans": []
+    },
+    {
+      "id": "b0139",
+      "source": "On AoPS Bench, four collaborating SmolSwarm-9B agents achieve 76% accuracy compared with 65% for token-matched serial reasoning. On SmallMath, the corresponding figures are 85.2% and 80.3%.",
+      "spans": []
+    },
+    {
+      "id": "b0140",
+      "source": "In other words, collaboration allows us to improve accuracy and reduce latency simultaneously.",
+      "spans": []
+    },
+    {
+      "id": "b0141",
+      "source": "Better problem-solvers aren't necessarily better teammates",
+      "spans": []
+    },
+    {
+      "id": "b0142",
+      "source": "There's a possible alternative explanation for these results. By fine-tuning on thousands of successful math trajectories, we may simply have trained a better math model. Would we see similar improvements in swarm performance if we trained on solutions generated by individual agents?",
+      "spans": []
+    },
+    {
+      "id": "b0143",
+      "source": "To find out, we trained a second model, Solo-SFT, using the same training recipe and pool of problems as SmolSwarm-9B. This time, we generated four independent solutions per problem and applied the same correctness and quality filters.",
+      "spans": [
+        {
+          "start": 40,
+          "end": 48,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0144",
+      "source": "The resulting dataset contained 8,059 trajectories and 66 million supervised tokens, giving Solo-SFT roughly 25% more training tokens than SmolSwarm-9B.",
+      "spans": []
+    },
+    {
+      "id": "b0145",
+      "source": "The results were surprising. While Solo-SFT improved individual accuracy from 50.5% to 54.2%, its performance in a team of four fell from 69.8% to 60.6%.",
+      "spans": [
+        {
+          "start": 128,
+          "end": 152,
+          "kind": "strong"
+        }
+      ]
+    },
+    {
+      "id": "b0146",
+      "source": "Looking at the message board gives us a clue as to why. Nearly 80% of Solo-SFT agents never posted a message, and over half of all teams completed their task without exchanging a single message.",
+      "spans": []
+    },
+    {
+      "id": "b0147",
+      "source": "—",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 0,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0148",
+      "source": "Qwen3.5-9B",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 1,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0149",
+      "source": "Solo-SFT",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 2,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0150",
+      "source": "SmolSwarm-9B",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 0,
+        "column": 3,
+        "header": true,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0151",
+      "source": "Solo accuracy",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0152",
+      "source": "50.5%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0153",
+      "source": "54.2%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0154",
+      "source": "58.0%",
+      "spans": [
+        {
+          "start": 0,
+          "end": 5,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 1,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0155",
+      "source": "Team@4 accuracy",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0156",
+      "source": "69.8%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0157",
+      "source": "60.6%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0158",
+      "source": "76.0%",
+      "spans": [
+        {
+          "start": 0,
+          "end": 5,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 2,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0159",
+      "source": "Silent agents ↓",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0160",
+      "source": "37.2%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0161",
+      "source": "79.1%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0162",
+      "source": "14.8%",
+      "spans": [
+        {
+          "start": 0,
+          "end": 5,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 3,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0163",
+      "source": "Silent teams ↓",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0164",
+      "source": "11.0%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0165",
+      "source": "57.6%",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0166",
+      "source": "5.3%",
+      "spans": [
+        {
+          "start": 0,
+          "end": 4,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 4,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0167",
+      "source": "Messages per team",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 0,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0168",
+      "source": "6.2",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 1,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0169",
+      "source": "1.6",
+      "spans": [],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 2,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0170",
+      "source": "8.8",
+      "spans": [
+        {
+          "start": 0,
+          "end": 3,
+          "kind": "strong"
+        }
+      ],
+      "table": {
+        "id": "t3",
+        "row": 5,
+        "column": 3,
+        "header": false,
+        "colspan": 1,
+        "rowspan": 1
+      }
+    },
+    {
+      "id": "b0171",
+      "source": "Fine-tuning on individual solutions appears to reinforce the tendency of agents to work in isolation. Training on collaborative trajectories, on the other hand, improves both individual and collective performance.",
+      "spans": []
+    },
+    {
+      "id": "b0172",
+      "source": "What's next?",
+      "spans": []
+    },
+    {
+      "id": "b0173",
+      "source": "So far, we've taught agents to collaborate by showing them examples of successful teamwork. How much further can we push things by rewarding them directly for the performance of their team?",
+      "spans": []
+    },
+    {
+      "id": "b0174",
+      "source": "We've started exploring this question using reinforcement learning (RL). Following s³, we initialise our policy with SmolSwarm-9B and train teams of four agents using GRPO, with each agent receiving the same reward based on the team's average accuracy. This gives agents an incentive to help their teammates succeed, even when they've already solved the problem themselves.",
+      "spans": [
+        {
+          "start": 83,
+          "end": 85,
+          "kind": "a",
+          "href": "https://scalingswarms.com/"
+        }
+      ]
+    },
+    {
+      "id": "b0175",
+      "source": "After an initial increase in average reward in the first 20 steps, the training curve is rather flat and progress has stalled. However, when we evaluate an early checkpoint on our downstream benchmarks, a more interesting picture emerges.",
+      "spans": []
+    },
+    {
+      "id": "b0176",
+      "source": "We see improvements in team accuracy on both benchmarks, alongside fewer silent agents and greater participation on the message board.",
+      "spans": []
+    },
+    {
+      "id": "b0177",
+      "source": "These are preliminary results, and we're still exploring how to scale multi-agent RL effectively. Stay tuned!",
+      "spans": []
+    }
+  ],
+  "inlineContentBodyHash": "b8823e5fef406cfbb58a0a6d15e9a1766ff2fed8445585b6c720207e0d1439ee",
+  "codeContent": [],
+  "mediaLayoutVersion": 1,
+  "mediaLayoutBodyHash": "b8823e5fef406cfbb58a0a6d15e9a1766ff2fed8445585b6c720207e0d1439ee",
+  "mediaLayout": [],
+  "mediaLayoutUnplaced": [],
+  "mediaLayoutMatched": 0,
+  "mediaLayoutStatus": "complete",
+  "contentIntegrity": {
+    "sourceImages": 0,
+    "savedImages": 0,
+    "sourceImageOccurrences": 0,
+    "placedImageOccurrences": 0,
+    "sourceVideos": 0,
+    "savedVideos": 0,
+    "bodyTruncated": false,
+    "unsupportedEmbeds": [
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/hero-scaling-curves-static.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/clean-replay.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/derived-latency.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/prompt-compare.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/prompt-steering-plots.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/smolswarm-recipe.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/filter-demo.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/sft-vs-base-results.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/aops-difficulty-scaling.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/smallmath-difficulty-scaling.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/solo-sft-ablation.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/rl-reward-curve.html",
+        "reason": "unsupported_embed"
+      },
+      {
+        "type": "iframe",
+        "url": "https://huggingfaceswarms-smol-swarm-figures.static.hf.space/rl-vs-sft.html",
+        "reason": "unsupported_embed"
+      }
+    ],
+    "status": "partial"
+  },
+  "mediaLayoutCheckedAt": "2026-12-17T22:17:26.922659Z",
+  "mediaCheckedAt": "2026-12-17T22:17:26.889533Z",
+  "summaryZh": "SmolSwarm：通过自我蒸馏学习协作。我们展示了一个简单的训练方法如何将开放模型变成有效的队友，用一小部分代币来匹配更大群的性能。在代理群中，多个代理并行地朝着共同的目标努力，探索不同的方法并借鉴彼此的发现。",
+  "summaryGeneratedAt": "2026-12-17T22:17:56.544681Z",
+  "summaryModel": "extractive-translate-v1",
+  "articleKind": "page"
+}
