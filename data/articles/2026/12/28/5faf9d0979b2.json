@@ -22,6 +22,12 @@
   "body": "When an internal DNS lookup failed at GitHub, identifying the root cause wasn't always straightforward. A problem in the resolver, authoritative DNS server, or record synchronization system could produce similar symptoms, making troubleshooting difficult and recovery more complicated than it needed to be.\n\nGitHub's infrastructure has evolved significantly over the years. What began in a small number of bare-metal data centers has expanded into Azure as the platform has grown and its infrastructure needs have become more complex. As our footprint expanded, maintaining a reliable and scalable DNS infrastructure became increasingly important. Our existing DNS architecture, built around multiple independently operated components, introduced operational complexity and dependencies that made failures harder to diagnose and changes more difficult to manage.\n\nTo address these challenges, the Edge Foundation team set out to simplify GitHub's internal DNS architecture. We rebuilt the stack using PowerDNS, consolidating multiple DNS components into a more cohesive platform where each host can serve queries from locally available records. Before routing production traffic to the new stack, we validated its behavior against real production queries, comparing responses and observing performance under realistic workloads.\n\nIn this post, we'll explore the challenges with our legacy DNS architecture, the design decisions and trade-offs behind our new system, Excelsior, and the techniques we used to validate and deploy it safely.\n\nThe Edge Foundation team operates several critical parts of GitHub’s front door, including DNS, CDN, edge networking, and GitHub Pages. The DNS architecture was fragile because a single lookup could depend on three different DNS systems, each with a distinct responsibility.\n\nUnbound acted as the recursive resolver and caching layer. It received DNS queries, reused cached answers when possible, and forwarded requests that required authoritative resolution.\n\nNSD served as the intermediary authoritative nameserver. It answered for configured zones and provided a layer between the resolvers and the hidden primary.\n\nPowerDNS was the hidden primary and source of authoritative DNS data. It held the canonical zone information from which the serving layer obtained updates.\n\nPublic DNS added another layer. We use Amazon Route 53 and NS1 as external authoritative providers for internet-facing zones, giving us redundancy outside our own infrastructure. However, each provider had its own API, configuration model, propagation behavior, and monitoring surface. Keeping records synchronized between the two made public DNS changes harder to validate and troubleshoot.\n\nThe challenge was not any one system in isolation, but the handoffs between them. A failed resolution could originate in the cache, the intermediary serving layer, the authoritative source, or the synchronization path connecting them. That made incidents harder to diagnose and recovery more dependent on understanding the behavior and configuration of all three systems.\n\nCode-named after the Excelsior class starship, our new internal DNS architecture standardizes the entire stack on PowerDNS . PowerDNS provided every DNS role we needed within one product family; the PowerDNS Recursor replaced Unbound for recursive resolution and caching, while the PowerDNS Authoritative Server replaced NSD and the previous authoritative PowerDNS layer.\n\nThis consolidation allowed us to replace three separately operated systems with a single, coherent platform and reduce the required footprint to one machine per deployment. It also gave us access to dnsdist , PowerDNS’s DNS-aware traffic-management layer.\n\n## Validating Excelsior with dnstap\n\ndnstap was central to how we validated Excelsior. Before moving production traffic, we used its shadowing capability to duplicate real DNS queries and send a copy to the new PowerDNS stack while the existing stack continued to provide the client-facing response. Because the shadow response was never returned to the requester, we could exercise Excelsior with representative production traffic without putting availability at risk.\n\nThis let us compare the behavior of the old and new paths, identify response differences, and observe latency and resource usage under realistic load. Shadowing gave us evidence that the consolidated stack behaved correctly and could handle production demand before we made it authoritative for live queries. The result was a simpler architecture with fewer handoffs, more consistent observability, and a safer, data-driven path to cutover.\n\n## Moving beyond zone transfers\n\nTraditional DNS replication relies on full or incremental zone transfers—AXFR and IXFR—to copy zone data from a primary authoritative server to its secondaries. We chose not to make zone transfers the foundation of Excelsior because they would preserve the same primary-and-secondary hierarchy we were trying to remove. That model requires transfer permissions, notifications, serial-number coordination, and explicit knowledge of which servers own or consume each zone. It also keeps state distribution tied to the availability and connectivity of designated authoritative hosts. The lack of observability made us fly blind because we had no insight into which zones were up to date.\n\nInstead, every Excelsior host runs the same authoritative stack and receives the same replicated state. A host does not need to locate a primary or request a transfer before it can serve a zone. This makes each machine independently useful and removes the special-purpose transfer path from normal state synchronization.\n\n## Replicating PowerDNS state with Lightning Stream\n\nTo distribute state across Excelsior hosts, we chose Lightning Stream , an open source PowerDNS tool that synchronizes PowerDNS Authoritative LMDB databases through shared object storage. Its multi-writer model allows any instance to publish changes while all instances converge on an eventually consistent global view of DNS data.\n\nThe original implementation was built around S3-compatible storage, but Excelsior needed to use Azure Blob Storage. To close that gap, we contributed an Azure backend to Simpleblob , the PowerDNS Go library that provides a common interface for object-storage operations. We then integrated that backend into Lightning Stream, enabling it to use Azure Blob Storage without embedding provider-specific storage logic in the synchronization engine.\n\nWith the Azure backend in place, Lightning Stream reads changes from each host’s local LMDB database and stores snapshots in a shared Blob Storage container. Other Excelsior hosts retrieve and merge those snapshots into their own databases. DNSSEC keys and other authoritative state move with the database, so every host can reach the same view without direct server-to-server zone transfers.\n\nBlob Storage is a durable coordination point, not part of the DNS query path. Each host answers queries from its local database and can continue serving during a temporary storage interruption. Contributing the Azure support upstream also avoided a permanent internal fork and made the same storage option available to other Lightning Stream users.\n\n## Keeping the recursor in sync\n\nReplicating the authoritative database solves only part of the problem. The recursor must also know which zones are available locally and should be sent to the authoritative service. We built the Zone Updater to manage that relationship explicitly. The service polls the PowerDNS Authoritative REST API, compares the available authoritative zones with the recursor’s current configuration, and detects additions or removals.\n\nWhen the zone set changes, the Zone Updater rewrites the recursor’s forward-zones configuration so queries for those zones are directed to the local authoritative server. The recursor can then reload the targeted configuration without relying on AXFR or IXFR to discover and copy the zone. Lightning Stream distributes the zone data; the Zone Updater makes that data reachable through the query path. Separating those responsibilities gives us a more observable and controlled synchronization model than using zone transfers for both state movement and server coordination.\n\nOur full client path can be visualized as such:\n\nExcelsior gives us a simpler and more resilient foundation for internal DNS. By consolidating recursive, authoritative, and traffic-management roles within the PowerDNS ecosystem, we reduced the number of systems and handoffs involved in each query. Moving away from zone transfers removed the operational coupling between primary and secondary servers, while Lightning Stream and Azure Blob Storage gave us a durable, Azure-native way to replicate DNS data. The Zone Updater completes the design by keeping recursor routing aligned with the zones available on each host.\n\nTogether, these changes make the DNS stack easier to deploy, validate, observe, and recover. Each host can serve from local state, updates move through well-defined paths, and fewer specialized components need to be coordinated during routine changes or incidents.\n\nExplore the building blocks. Learn more about PowerDNS and see how Lightning Stream works .\n\nThe post Re-architecting GitHub’s DNS: Building a simpler, more resilient stack appeared first on The GitHub Blog .",
   "images": [
     {
+      "src": "https://blog.github.com/media/blog/re-architecting-githubs-dns-building-a-simpler-more-resilient-stack/header.png",
+      "alt": "Decorative background featuring GitHub invertocat logos.",
+      "originalUrl": "https://blog.github.com/media/blog/re-architecting-githubs-dns-building-a-simpler-more-resilient-stack/header.png",
+      "id": "image_79e07fd1ff68bb85"
+    },
+    {
       "src": "https://blog.github.com/media/blog/re-architecting-githubs-dns-building-a-simpler-more-resilient-stack/legacy-dns.png",
       "alt": "Legacy DNS infra",
       "originalUrl": "https://blog.github.com/media/blog/re-architecting-githubs-dns-building-a-simpler-more-resilient-stack/legacy-dns.png",
@@ -65,45 +71,56 @@
       "mediaId": "image_be6bae1b3b1c0cea",
       "type": "image",
       "afterBlockId": "b0010",
-      "order": 10
+      "order": 14
     },
     {
       "mediaId": "image_ccd59e599241f84d",
       "type": "image",
       "afterBlockId": "b0012",
-      "order": 13
+      "order": 17
     },
     {
       "mediaId": "image_c39266c411b99099",
       "type": "image",
       "afterBlockId": "b0014",
-      "order": 16
+      "order": 20
     },
     {
       "mediaId": "image_a47f830d309d0047",
       "type": "image",
       "afterBlockId": "b0015",
-      "order": 18
+      "order": 22
     },
     {
       "mediaId": "image_4da04a88dece79b2",
       "type": "image",
       "afterBlockId": "b0020",
-      "order": 24
+      "order": 28
     },
     {
       "mediaId": "image_580900a8722099f9",
       "type": "image",
       "afterBlockId": "b0027",
-      "order": 32
+      "order": 36
     }
   ],
-  "mediaLayoutUnplaced": [],
+  "mediaLayoutUnplaced": [
+    {
+      "mediaId": "image_79e07fd1ff68bb85",
+      "type": "image",
+      "reason": "ambiguous_or_changed_context",
+      "order": 1
+    }
+  ],
   "mediaLayoutMatched": 6,
-  "mediaLayoutStatus": "complete",
-  "mediaLayoutCheckedAt": "2026-12-28T22:34:59.753126Z",
+  "mediaLayoutStatus": "partial",
+  "mediaLayoutCheckedAt": "2026-12-28T23:00:57.907508Z",
   "summaryZh": "重新架构 GitHub 的 DNS：构建一个更简单、更有弹性的堆栈。当 GitHub 的内部 DNS 查找失败时，识别根本原因并不总是那么简单。解析器、权威 DNS 服务器或记录同步系统中的问题可能会产生类似的症状，从而使故障排除变得困难，恢复也比所需的更加复杂。",
   "summaryGeneratedAt": "2026-12-28T22:39:55.049890Z",
   "summaryModel": "extractive-translate-v1",
-  "articleKind": "feed"
+  "articleKind": "feed",
+  "videos": [],
+  "mediaCheckedAt": "2026-12-28T23:00:57.888138Z",
+  "mediaFormatVersion": 2,
+  "mediaRecheckedAt": "2026-12-28T23:00:57.907519Z"
 }
